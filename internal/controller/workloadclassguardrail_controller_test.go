@@ -22,7 +22,9 @@ import (
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
@@ -137,6 +139,73 @@ var _ = Describe("WorkloadClassGuardrail Controller", func() {
 				}
 				return false
 			}, "10s", "1s").Should(BeTrue())
+		})
+
+		It("should pass validation when constraints.placement has valid gke-spot-placement parameters", func() {
+			By("updating the resource with valid placement constraints")
+			g := &workloadsv1alpha1.WorkloadClassGuardrail{}
+			Expect(k8sClient.Get(ctx, typeNamespacedName, g)).To(Succeed())
+
+			g.Spec.Constraints.Placement = []workloadsv1alpha1.PluginConstraint{
+				{
+					Name:                  workloadsv1alpha1.PluginNameGKESpotPlacement,
+					AllowedConfigTemplate: "K8sAllowedSpotRatio",
+					Parameters: &apiextensionsv1.JSON{
+						Raw: []byte(`{"enforcementMode":"Allowed","minSpotRatio":"80%","fallback":{"allowFallbackToOnDemand":true,"maxFallbackRatio":"20%"},"reversion":{"requiredReversionAction":"Active","maxFallbackDuration":"2h"}}`),
+					},
+				},
+			}
+			Expect(k8sClient.Update(ctx, g)).To(Succeed())
+
+			By("reconciling")
+			controllerReconciler := &WorkloadClassGuardrailReconciler{
+				Client: k8sClient,
+				Scheme: k8sClient.Scheme(),
+			}
+			_, err := controllerReconciler.Reconcile(ctx, reconcile.Request{NamespacedName: typeNamespacedName})
+			Expect(err).NotTo(HaveOccurred())
+
+			By("checking the status for validated")
+			updatedGuardrail := &workloadsv1alpha1.WorkloadClassGuardrail{}
+			Expect(k8sClient.Get(ctx, typeNamespacedName, updatedGuardrail)).To(Succeed())
+			cond := meta.FindStatusCondition(updatedGuardrail.Status.Conditions, workloadsv1alpha1.ConditionTypeValidated)
+			Expect(cond).NotTo(BeNil())
+			Expect(cond.Status).To(Equal(metav1.ConditionTrue))
+			Expect(cond.Reason).To(Equal(workloadsv1alpha1.ReasonValidationPassed))
+		})
+
+		It("should fail validation when constraints.placement has invalid gke-spot-placement parameters", func() {
+			By("updating the resource with invalid placement constraints")
+			g := &workloadsv1alpha1.WorkloadClassGuardrail{}
+			Expect(k8sClient.Get(ctx, typeNamespacedName, g)).To(Succeed())
+
+			g.Spec.Constraints.Placement = []workloadsv1alpha1.PluginConstraint{
+				{
+					Name: workloadsv1alpha1.PluginNameGKESpotPlacement,
+					Parameters: &apiextensionsv1.JSON{
+						Raw: []byte(`{"enforcementMode":"InvalidMode","minSpotRatio":"150%"}`),
+					},
+				},
+			}
+			Expect(k8sClient.Update(ctx, g)).To(Succeed())
+
+			By("reconciling")
+			controllerReconciler := &WorkloadClassGuardrailReconciler{
+				Client: k8sClient,
+				Scheme: k8sClient.Scheme(),
+			}
+			_, err := controllerReconciler.Reconcile(ctx, reconcile.Request{NamespacedName: typeNamespacedName})
+			Expect(err).NotTo(HaveOccurred())
+
+			By("checking the status for violations")
+			updatedGuardrail := &workloadsv1alpha1.WorkloadClassGuardrail{}
+			Expect(k8sClient.Get(ctx, typeNamespacedName, updatedGuardrail)).To(Succeed())
+			cond := meta.FindStatusCondition(updatedGuardrail.Status.Conditions, workloadsv1alpha1.ConditionTypeValidated)
+			Expect(cond).NotTo(BeNil())
+			Expect(cond.Status).To(Equal(metav1.ConditionFalse))
+			Expect(cond.Reason).To(Equal(workloadsv1alpha1.ReasonValidationFailed))
+			Expect(cond.Message).To(ContainSubstring(`invalid enforcementMode "InvalidMode"`))
+			Expect(cond.Message).To(ContainSubstring(`invalid minSpotRatio "150%"`))
 		})
 	})
 })
