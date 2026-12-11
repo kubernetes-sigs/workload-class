@@ -19,12 +19,14 @@ package controller
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"testing"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	policyv1 "k8s.io/api/policy/v1"
+	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -51,6 +53,23 @@ func spotPodAt(name string, startTime time.Time) *corev1.Pod {
 	pod := newWorkloadPod(name, "spot-node-1", startTime)
 	pod.Spec.Tolerations = fallbackPodAt("", startTime).Spec.Tolerations
 	return pod
+}
+
+// maxFallbackGuardrail returns a WorkloadClassGuardrail whose gke-spot-placement constraint sets
+// reversion.maxFallbackDuration.
+func maxFallbackGuardrail(name, maxFallbackDuration string) *workloadsv1alpha1.WorkloadClassGuardrail {
+	raw := fmt.Sprintf(`{"reversion":{"maxFallbackDuration":%q}}`, maxFallbackDuration)
+	return &workloadsv1alpha1.WorkloadClassGuardrail{
+		ObjectMeta: metav1.ObjectMeta{Name: name},
+		Spec: workloadsv1alpha1.WorkloadClassGuardrailSpec{
+			Constraints: workloadsv1alpha1.Constraints{
+				Placement: []workloadsv1alpha1.PluginConstraint{{
+					Name:       workloadsv1alpha1.PluginNameGKESpotPlacement,
+					Parameters: &apiextensionsv1.JSON{Raw: []byte(raw)},
+				}},
+			},
+		},
+	}
 }
 
 func remainingPodNames(t *testing.T, c client.Client) []string {
@@ -84,6 +103,8 @@ func TestReconcileSpotReversion(t *testing.T) {
 		reversion *workloadsv1alpha1.SpotReversionPolicy
 		windows   []workloadsv1alpha1.DisruptionWindow
 		mutateWC  func(wc *workloadsv1alpha1.WorkloadClass)
+		// guardrails are added to the cluster; used for maxFallbackDuration.
+		guardrails []client.Object
 		// rejectWith, if set, makes every eviction fail with this error.
 		rejectWith    error
 		pods          []client.Object
@@ -180,6 +201,91 @@ func TestReconcileSpotReversion(t *testing.T) {
 			cs:   &workloadsv1alpha1.CapacityStrategy{Action: workloadsv1alpha1.FallbackActionFail}, reversion: &activeNoFloor,
 			pods:          []client.Object{fallbackPodAt("stray", hourAgo)},
 			wantRemaining: []string{"stray"},
+		},
+		{
+			name: "maxFallbackDuration forces eviction under Lazy once a Pod is over the limit",
+			cs:   fallbackCS("100%"), reversion: &workloadsv1alpha1.SpotReversionPolicy{Action: workloadsv1alpha1.LazyReversionAction},
+			guardrails:    []client.Object{maxFallbackGuardrail("default", "1h")},
+			pods:          []client.Object{fallbackPodAt("over-limit", now.Add(-2*time.Hour)), fallbackPodAt("under-limit", now.Add(-30*time.Minute))},
+			wantRemaining: []string{"under-limit"},
+			wantRequeue:   30 * time.Minute,
+		},
+		{
+			name: "maxFallbackDuration overrides minDurationOnFallback under Active",
+			cs:   fallbackCS("100%"),
+			reversion: &workloadsv1alpha1.SpotReversionPolicy{
+				Action: workloadsv1alpha1.ActiveReversionAction, MinDurationOnFallback: &metav1.Duration{Duration: 30 * time.Minute},
+			},
+			guardrails:    []client.Object{maxFallbackGuardrail("default", "10m")},
+			pods:          []client.Object{fallbackPodAt("fallback-1", now.Add(-15*time.Minute))},
+			wantRemaining: []string{},
+		},
+		{
+			name: "maxFallbackDuration forces eviction even when the Spot share is already met",
+			cs:   fallbackCS("50%"), reversion: &activeNoFloor,
+			guardrails: []client.Object{maxFallbackGuardrail("default", "1h")},
+			// 3 of 4 on Spot satisfies 50%; the over-limit fallback Pod is evicted anyway.
+			pods: []client.Object{
+				spotPodAt("spot-1", hourAgo), spotPodAt("spot-2", hourAgo), spotPodAt("spot-3", hourAgo),
+				fallbackPodAt("over-limit", now.Add(-2*time.Hour)),
+			},
+			wantRemaining: []string{"spot-1", "spot-2", "spot-3"},
+		},
+		{
+			name: "Active under the Spot share met requeues for maxFallbackDuration of the oldest fallback Pod",
+			cs:   fallbackCS("50%"), reversion: &activeNoFloor,
+			guardrails: []client.Object{maxFallbackGuardrail("default", "1h")},
+			pods: []client.Object{
+				spotPodAt("spot-1", hourAgo), spotPodAt("spot-2", hourAgo), spotPodAt("spot-3", hourAgo),
+				fallbackPodAt("under-limit", now.Add(-40*time.Minute)),
+			},
+			wantRemaining: []string{"spot-1", "spot-2", "spot-3", "under-limit"},
+			wantRequeue:   20 * time.Minute,
+		},
+		{
+			name: "maxFallbackDuration never forces eviction under None",
+			cs:   fallbackCS("100%"), reversion: &workloadsv1alpha1.SpotReversionPolicy{Action: workloadsv1alpha1.NoneReversionAction},
+			guardrails:    []client.Object{maxFallbackGuardrail("default", "1h")},
+			pods:          []client.Object{fallbackPodAt("over-limit", now.Add(-2*time.Hour))},
+			wantRemaining: []string{"over-limit"},
+		},
+		{
+			name: "maxFallbackDuration never forces eviction under an unset (None) reversion action",
+			cs:   fallbackCS("100%"), reversion: &workloadsv1alpha1.SpotReversionPolicy{},
+			guardrails:    []client.Object{maxFallbackGuardrail("default", "1h")},
+			pods:          []client.Object{fallbackPodAt("over-limit", now.Add(-2*time.Hour))},
+			wantRemaining: []string{"over-limit"},
+		},
+		{
+			name: "the strictest maxFallbackDuration across guardrails applies",
+			cs:   fallbackCS("100%"), reversion: &workloadsv1alpha1.SpotReversionPolicy{Action: workloadsv1alpha1.LazyReversionAction},
+			guardrails:    []client.Object{maxFallbackGuardrail("lenient", "4h"), maxFallbackGuardrail("strict", "20m")},
+			pods:          []client.Object{fallbackPodAt("fallback-1", now.Add(-30*time.Minute))},
+			wantRemaining: []string{},
+		},
+		{
+			name: "forced eviction skips Pods without a controller owner",
+			cs:   fallbackCS("100%"), reversion: &workloadsv1alpha1.SpotReversionPolicy{Action: workloadsv1alpha1.LazyReversionAction},
+			guardrails: []client.Object{maxFallbackGuardrail("default", "10m")},
+			pods: func() []client.Object {
+				bare := fallbackPodAt("bare", hourAgo)
+				bare.OwnerReferences = nil
+				return []client.Object{bare}
+			}(),
+			wantRemaining: []string{"bare"},
+		},
+		{
+			name: "forced eviction still respects the disruption window",
+			cs:   fallbackCS("100%"), reversion: &workloadsv1alpha1.SpotReversionPolicy{Action: workloadsv1alpha1.LazyReversionAction},
+			guardrails: []client.Object{maxFallbackGuardrail("default", "10m")},
+			windows: []workloadsv1alpha1.DisruptionWindow{{
+				Name: "evening", DaysOfWeek: []string{"Friday"}, TimeZone: "Etc/UTC", StartTime: "22:00", EndTime: "23:59",
+			}},
+			rejectWith:        apierrors.NewForbidden(corev1.Resource("pods"), "fallback-1", nil),
+			pods:              []client.Object{fallbackPodAt("fallback-1", hourAgo), fallbackPodAt("fallback-2", hourAgo)},
+			wantRemaining:     []string{"fallback-1", "fallback-2"},
+			wantRequeue:       7 * time.Hour,
+			wantEvictAttempts: 1,
 		},
 		{
 			name: "rejected eviction outside the disruption window stops and requeues for the next window",
@@ -294,6 +400,7 @@ func TestReconcileSpotReversion(t *testing.T) {
 			}
 
 			objects := append([]client.Object{spotNode("spot-node-1", true, false), onDemandNodeObj.DeepCopy(), wc}, tc.pods...)
+			objects = append(objects, tc.guardrails...)
 			evictAttempts := 0
 			builder := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objects...)
 			if tc.rejectWith != nil {
@@ -358,7 +465,7 @@ func TestReconcileSpotReversion_SkipsMatchingReservationNodes(t *testing.T) {
 	odPod := fallbackPodAt("ondemand-1", twoHoursAgo)
 
 	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&workloadsv1alpha1.WorkloadClass{}).
-		WithObjects(spotNode("spot-node-1", true, false), onDemandNodeObj.DeepCopy(), resNode, wc, policy, resPod, odPod).
+		WithObjects(spotNode("spot-node-1", true, false), onDemandNodeObj.DeepCopy(), resNode, wc, policy, maxFallbackGuardrail("g-max", "30m"), resPod, odPod).
 		Build()
 	r := &GKESpotPlacementReconciler{Client: c, Scheme: scheme}
 
@@ -439,6 +546,29 @@ nodeGroups:
 				t.Errorf("InFallback = %q, want True (set before reversion ran)", got)
 			}
 		})
+	}
+}
+
+func TestFindWorkloadClassesForGuardrail(t *testing.T) {
+	scheme := newGKESpotScheme()
+
+	fallbackWC := newManagedWC(fallbackCS("100%"))
+	failWC := newManagedWC(&workloadsv1alpha1.CapacityStrategy{Action: workloadsv1alpha1.FallbackActionFail})
+	failWC.Name = "fail-wc"
+
+	r := &GKESpotPlacementReconciler{
+		Client: fake.NewClientBuilder().WithScheme(scheme).WithObjects(fallbackWC, failWC).Build(),
+		Scheme: scheme,
+	}
+
+	g := maxFallbackGuardrail("default", "1h")
+	reqs := r.findWorkloadClassesForGuardrail(context.Background(), g)
+	if len(reqs) != 1 || reqs[0].Name != fallbackWC.Name || reqs[0].Namespace != fallbackWC.Namespace {
+		t.Errorf("expected a single reconcile request for %s/%s, got %v", fallbackWC.Namespace, fallbackWC.Name, reqs)
+	}
+
+	if reqs := r.findWorkloadClassesForGuardrail(context.Background(), nil); len(reqs) != 0 {
+		t.Errorf("expected 0 reconcile requests for nil object, got %d", len(reqs))
 	}
 }
 
@@ -554,4 +684,86 @@ func TestReconcileSpotReversion_ReturnsSpotCapacityErrors(t *testing.T) {
 	if got := remainingPodNames(t, c); !slices.Equal(got, []string{"fallback-1"}) {
 		t.Errorf("remaining Pods = %v, want [fallback-1]", got)
 	}
+}
+
+func TestGuardrailMaxFallbackDuration(t *testing.T) {
+	scheme := newGKESpotScheme()
+	guardrail := func(name string, constraints ...workloadsv1alpha1.PluginConstraint) *workloadsv1alpha1.WorkloadClassGuardrail {
+		return &workloadsv1alpha1.WorkloadClassGuardrail{
+			ObjectMeta: metav1.ObjectMeta{Name: name},
+			Spec:       workloadsv1alpha1.WorkloadClassGuardrailSpec{Constraints: workloadsv1alpha1.Constraints{Placement: constraints}},
+		}
+	}
+	constraint := func(plugin, raw string) workloadsv1alpha1.PluginConstraint {
+		return workloadsv1alpha1.PluginConstraint{Name: plugin, Parameters: &apiextensionsv1.JSON{Raw: []byte(raw)}}
+	}
+	dur := func(d time.Duration) *time.Duration { return &d }
+
+	testCases := []struct {
+		name       string
+		guardrails []client.Object
+		want       *time.Duration
+	}{
+		{name: "no guardrails", want: nil},
+		{
+			name:       "guardrail without maxFallbackDuration",
+			guardrails: []client.Object{guardrail("g", constraint(workloadsv1alpha1.PluginNameGKESpotPlacement, `{"enforcementMode":"Allowed"}`))},
+			want:       nil,
+		},
+		{
+			name: "malformed guardrail JSON is skipped alongside a valid guardrail",
+			guardrails: []client.Object{
+				guardrail("bad", constraint(workloadsv1alpha1.PluginNameGKESpotPlacement, `{"reversion":{"bogus":true}}`)),
+				maxFallbackGuardrail("good", "2h"),
+			},
+			want: dur(2 * time.Hour),
+		},
+		{
+			name: "negative maxFallbackDuration is skipped",
+			guardrails: []client.Object{
+				maxFallbackGuardrail("negative", "-1h"),
+				maxFallbackGuardrail("good", "3h"),
+			},
+			want: dur(3 * time.Hour),
+		},
+		{
+			name: "entries for other plugins are ignored",
+			guardrails: []client.Object{guardrail("other",
+				constraint("other-placement-plugin", `{"reversion":{"maxFallbackDuration":"1m"}}`),
+				constraint(workloadsv1alpha1.PluginNameGKESpotPlacement, `{"reversion":{"maxFallbackDuration":"1h"}}`),
+			)},
+			want: dur(time.Hour),
+		},
+		{
+			name:       "0s is a valid (strictest) limit",
+			guardrails: []client.Object{maxFallbackGuardrail("zero", "0s"), maxFallbackGuardrail("lenient", "1h")},
+			want:       dur(0),
+		},
+		{
+			name:       "the strictest limit across guardrails wins",
+			guardrails: []client.Object{maxFallbackGuardrail("lenient", "4h"), maxFallbackGuardrail("strict", "20m")},
+			want:       dur(20 * time.Minute),
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := &GKESpotPlacementReconciler{Client: fake.NewClientBuilder().WithScheme(scheme).WithObjects(tc.guardrails...).Build(), Scheme: scheme}
+			got, err := r.guardrailMaxFallbackDuration(context.Background())
+			if err != nil {
+				t.Fatalf("guardrailMaxFallbackDuration() unexpected error: %v", err)
+			}
+			switch {
+			case got == nil && tc.want == nil:
+			case got == nil || tc.want == nil || *got != *tc.want:
+				t.Errorf("guardrailMaxFallbackDuration() = %v, want %v", fmtDuration(got), fmtDuration(tc.want))
+			}
+		})
+	}
+}
+
+func fmtDuration(d *time.Duration) string {
+	if d == nil {
+		return "<nil>"
+	}
+	return d.String()
 }
