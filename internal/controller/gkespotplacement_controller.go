@@ -59,7 +59,7 @@ type GKESpotPlacementReconciler struct {
 
 // +kubebuilder:rbac:groups=workloads.x-k8s.io,resources=workloadclasses,verbs=get;list;watch
 // +kubebuilder:rbac:groups=workloads.x-k8s.io,resources=workloadclasses/status,verbs=get;update;patch
-// +kubebuilder:rbac:groups=workloads.x-k8s.io,resources=gkespotplacementpolicies,verbs=get;list;watch
+// +kubebuilder:rbac:groups=workloads.x-k8s.io,resources=gkespotplacementpolicies;workloadclassguardrails,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=configmaps;nodes,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=pods/eviction,verbs=create
@@ -136,6 +136,11 @@ func (r *GKESpotPlacementReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Watches(
 			&workloadsv1alpha1.GKESpotPlacementPolicy{}, // Re-evaluate fallback/reversion when the referenced policy changes
 			handler.EnqueueRequestsFromMapFunc(r.findWorkloadClassesForPolicy),
+			builder.WithPredicates(predicate.GenerationChangedPredicate{}),
+		).
+		Watches(
+			&workloadsv1alpha1.WorkloadClassGuardrail{}, // Re-evaluate maxFallbackDuration when guardrails change
+			handler.EnqueueRequestsFromMapFunc(r.findWorkloadClassesForGuardrail),
 			builder.WithPredicates(predicate.GenerationChangedPredicate{}),
 		).
 		Watches(
