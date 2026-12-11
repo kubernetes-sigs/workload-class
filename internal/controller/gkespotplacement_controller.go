@@ -43,7 +43,6 @@ import (
 //
 //   - Spot capacity detection (kube-system/cluster-autoscaler-status, Spot node readiness).
 //   - Tracking the InFallback condition on WorkloadClass status.
-//   - Active reversion: evicting Pods from On-Demand fallback nodes once Spot capacity returns.
 //
 // The central WorkloadClassReconciler stays provider-agnostic (guardrail validation, PlacementPluginAttached
 // bookkeeping, maintenance readiness, PDB management). The GKESpotPlacementPolicyReconciler validates policies
@@ -52,19 +51,18 @@ import (
 // InfrastructureProfileRef at all (matching the Pod placement webhook).
 type GKESpotPlacementReconciler struct {
 	client.Client
-	Scheme *runtime.Scheme
+	// APIReader bypasses the informer cache for conflict-retry reads (e.g. mgr.GetAPIReader()).
+	APIReader client.Reader
+	Scheme    *runtime.Scheme
 }
 
 // +kubebuilder:rbac:groups=workloads.x-k8s.io,resources=workloadclasses,verbs=get;list;watch
+// +kubebuilder:rbac:groups=workloads.x-k8s.io,resources=workloadclasses/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=workloads.x-k8s.io,resources=gkespotplacementpolicies,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=pods;namespaces,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=configmaps;nodes,verbs=get;list;watch
 
 // Reconcile runs the GKE Spot placement runtime loop for a single WorkloadClass.
-//
-// It only acts once the central controller has validated the WorkloadClass placement configuration and, when a
-// GKESpotPlacementPolicy is referenced, once the policy controller has attached it (see isReady). The runtime
-// behavior (InFallback tracking and Spot reversion) is added in follow-ups.
 func (r *GKESpotPlacementReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	log := logf.FromContext(ctx)
 
@@ -75,20 +73,59 @@ func (r *GKESpotPlacementReconciler) Reconcile(ctx context.Context, req ctrl.Req
 
 	if !utils.IsGKESpotManaged(wc) {
 		// The predicate filters these out on events, but a WorkloadClass can be requeued from a watch mapping,
-		// or have just left the plugin's scope via a spec change.
-		return ctrl.Result{}, nil
+		// or have just left the plugin's scope via a spec change. Drop any status this plugin owns.
+		return ctrl.Result{}, r.clearFallbackState(ctx, wc)
 	}
 
+	// Only act once the central controller has validated the WorkloadClass and, when a GKESpotPlacementPolicy
+	// is referenced, once the policy controller has attached it. Until then the Pod placement webhook does not
+	// mutate this WorkloadClass's Pods either, so any InFallback condition would be stale and is removed.
+	//
+	// The exception is a pending placement: the central controller resets PlacementPluginAttached to PluginPending
+	// on every generation bump until the policy controller reconciles the new generation, the placement
+	// conditions are stale until both controllers catch up, and PlacementValidated still reports the plugin as
+	// unattached until the central controller re-validates after the policy controller attaches. That is
+	// transient and happens on any spec edit, so the condition (and with it a latched None fallback) is left
+	// untouched.
 	if !isReady(wc) {
 		if isPlacementPluginPending(wc) || hasStalePlacementConditions(wc) || isAwaitingPlacementRevalidation(wc) {
-			log.V(1).Info("Placement plugin is pending or the placement conditions are stale; waiting for them to be updated")
+			log.V(1).Info("Placement plugin is pending or the placement conditions are stale; leaving GKE Spot placement state untouched")
 			return ctrl.Result{}, nil
 		}
-		log.V(1).Info("WorkloadClass placement is not validated or its policy is not attached; skipping")
-		return ctrl.Result{}, nil
+		log.V(1).Info("WorkloadClass is not validated or its policy is not attached; clearing GKE Spot placement state")
+		return ctrl.Result{}, r.clearFallbackState(ctx, wc)
 	}
 
-	log.V(1).Info("Reconciled GKE Spot placement")
+	var policy *workloadsv1alpha1.GKESpotPlacementPolicy
+	if tracksFallback(wc) {
+		var state referencedPolicyState
+		var err error
+		policy, state, err = r.referencedPolicy(ctx, wc)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		switch state {
+		case policyUnusable:
+			// The policy controller is about to detach the WorkloadClass. Don't act on a deleted or invalid policy
+			// (e.g. treat it as Lazy, or as having no FallbackReservation) in the meantime.
+			log.V(1).Info("Referenced GKESpotPlacementPolicy is missing, being deleted, or invalid; clearing GKE Spot placement state")
+			return ctrl.Result{}, r.clearFallbackState(ctx, wc)
+		case policyPending:
+			// Transient until the policy controller validates the policy's current generation (the policy watch
+			// passes Validated changes), so the condition (and with it a latched None fallback) is left untouched.
+			log.V(1).Info("Referenced GKESpotPlacementPolicy is not validated for its current generation yet; leaving GKE Spot placement state untouched")
+			return ctrl.Result{}, nil
+		}
+	}
+
+	// Track whether Spot-targeted Pods have fallen back to On-Demand (InFallback condition).
+	pods, err := r.reconcileFallbackState(ctx, wc, policy)
+	if err != nil {
+		log.Error(err, "Failed to reconcile Spot fallback state")
+		return ctrl.Result{}, err
+	}
+
+	log.V(1).Info("Reconciled GKE Spot placement", "fallbackPods", len(pods.fallback))
 	return ctrl.Result{}, nil
 }
 
@@ -97,9 +134,9 @@ func (r *GKESpotPlacementReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&workloadsv1alpha1.WorkloadClass{}, builder.WithPredicates(gkeSpotManagedPredicate())).
 		Watches(
-			&workloadsv1alpha1.GKESpotPlacementPolicy{}, // Re-evaluate when the referenced policy changes
+			&workloadsv1alpha1.GKESpotPlacementPolicy{}, // Re-evaluate fallback/reversion when the referenced policy changes
 			handler.EnqueueRequestsFromMapFunc(r.findWorkloadClassesForPolicy),
-			builder.WithPredicates(predicate.GenerationChangedPredicate{}),
+			builder.WithPredicates(gkeSpotPlacementPolicyPredicate()),
 		).
 		Watches(
 			&corev1.ConfigMap{}, // Re-check Spot capacity when kube-system/cluster-autoscaler-status changes
@@ -112,7 +149,7 @@ func (r *GKESpotPlacementReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			builder.WithPredicates(spotNodeReadinessPredicate()),
 		).
 		Watches(
-			&corev1.Pod{}, // Re-evaluate when Pods are bound, terminate, or are deleted
+			&corev1.Pod{}, // Re-evaluate InFallback when Pods are bound, terminate, or are deleted
 			handler.EnqueueRequestsFromMapFunc(r.findWorkloadClassForPod),
 			builder.WithPredicates(podPlacementChangePredicate()),
 		).

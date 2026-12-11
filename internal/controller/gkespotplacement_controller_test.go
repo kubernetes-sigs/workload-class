@@ -207,10 +207,17 @@ func newManagedWC(cs *workloadsv1alpha1.CapacityStrategy) *workloadsv1alpha1.Wor
 	}
 	return wc
 }
+
+// newPolicy returns a GKESpotPlacementPolicy with the given reversion that the policy controller has validated.
 func newPolicy(reversion workloadsv1alpha1.SpotReversionPolicy) *workloadsv1alpha1.GKESpotPlacementPolicy {
 	return &workloadsv1alpha1.GKESpotPlacementPolicy{
 		ObjectMeta: metav1.ObjectMeta{Name: testPolicyName},
 		Spec:       workloadsv1alpha1.GKESpotPlacementPolicySpec{Reversion: reversion},
+		Status: workloadsv1alpha1.GKESpotPlacementPolicyStatus{
+			Conditions: []metav1.Condition{
+				{Type: workloadsv1alpha1.ConditionTypeValidated, Status: metav1.ConditionTrue, Reason: workloadsv1alpha1.ReasonValidationPassed},
+			},
+		},
 	}
 }
 func TestPodPlacementChangePredicate(t *testing.T) {
