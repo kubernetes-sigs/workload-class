@@ -192,6 +192,10 @@ func main() {
 			setupLog.Error(err, "Failed to create webhook", "webhook", "WorkloadClassGuardrail")
 			os.Exit(1)
 		}
+		if err := webhookv1alpha1.SetupPodWebhookWithManager(mgr); err != nil {
+			setupLog.Error(err, "Failed to create webhook", "webhook", "Pod")
+			os.Exit(1)
+		}
 	}
 	if err := (&controller.WorkloadClassReconciler{
 		Client:    mgr.GetClient(),
