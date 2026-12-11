@@ -25,3 +25,29 @@ func ReferencesGKESpotPlacementPolicy(ref *workloadsv1alpha1.InfrastructureProfi
 		ref.Kind == workloadsv1alpha1.GKESpotPlacementPolicyKind &&
 		(ref.Group == "" || ref.Group == workloadsv1alpha1.GroupVersion.Group)
 }
+
+// TargetsSpot reports whether the WorkloadClass places any Pods on Spot capacity: it has a CapacityStrategy
+// whose Type is Spot (or unset, which defaults to Spot) and whose SpotRatio is above 0%.
+func TargetsSpot(wc *workloadsv1alpha1.WorkloadClass) bool {
+	if wc == nil || wc.Spec.CapacityStrategy == nil {
+		return false
+	}
+	cs := wc.Spec.CapacityStrategy
+	if cs.Type != "" && cs.Type != workloadsv1alpha1.SpotPlacementTypeSpot {
+		return false
+	}
+	ratio, err := SpotRatioPercent(cs.SpotRatio)
+	return err == nil && ratio > 0
+}
+
+// IsGKESpotManaged reports whether the gke-spot-placement plugin is responsible for the WorkloadClass's Spot
+// placement. That is the case when the WorkloadClass has a CapacityStrategy and either references a
+// GKESpotPlacementPolicy or has no InfrastructureProfileRef at all (in which case the CapacityStrategy is
+// applied with GKE defaults). WorkloadClasses referencing another profile kind belong to that profile's plugin.
+func IsGKESpotManaged(wc *workloadsv1alpha1.WorkloadClass) bool {
+	if wc == nil || wc.Spec.CapacityStrategy == nil {
+		return false
+	}
+	ref := wc.Spec.InfrastructureProfileRef
+	return ref == nil || ReferencesGKESpotPlacementPolicy(ref)
+}

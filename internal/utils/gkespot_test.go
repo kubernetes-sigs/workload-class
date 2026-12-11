@@ -46,3 +46,40 @@ func TestReferencesGKESpotPlacementPolicy(t *testing.T) {
 		})
 	}
 }
+
+func TestTargetsSpotAndIsGKESpotManaged(t *testing.T) {
+	if TargetsSpot(nil) {
+		t.Errorf("TargetsSpot(nil) = true, want false")
+	}
+	if IsGKESpotManaged(nil) {
+		t.Errorf("IsGKESpotManaged(nil) = true, want false")
+	}
+
+	testCases := []struct {
+		name        string
+		cs          *workloadsv1alpha1.CapacityStrategy
+		ref         *workloadsv1alpha1.InfrastructureProfileReference
+		wantSpot    bool
+		wantManaged bool
+	}{
+		{name: "no CapacityStrategy", wantSpot: false, wantManaged: false},
+		{name: "default type, no ref", cs: &workloadsv1alpha1.CapacityStrategy{}, wantSpot: true, wantManaged: true},
+		{name: "Spot with GKE ref", cs: &workloadsv1alpha1.CapacityStrategy{Type: workloadsv1alpha1.SpotPlacementTypeSpot}, ref: gkeRef(""), wantSpot: true, wantManaged: true},
+		{name: "Spot with 0% ratio", cs: &workloadsv1alpha1.CapacityStrategy{Type: workloadsv1alpha1.SpotPlacementTypeSpot, SpotRatio: "0%"}, ref: gkeRef(""), wantSpot: false, wantManaged: true},
+		{name: "OnDemand with GKE ref", cs: &workloadsv1alpha1.CapacityStrategy{Type: workloadsv1alpha1.SpotPlacementTypeOnDemand}, ref: gkeRef(""), wantSpot: false, wantManaged: true},
+		{name: "Spot with other profile kind", cs: &workloadsv1alpha1.CapacityStrategy{}, ref: &workloadsv1alpha1.InfrastructureProfileReference{Kind: "KarpenterSpotPolicy", Name: "p"}, wantSpot: true, wantManaged: false},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			wc := &workloadsv1alpha1.WorkloadClass{}
+			wc.Spec.CapacityStrategy = tc.cs
+			wc.Spec.InfrastructureProfileRef = tc.ref
+			if got := TargetsSpot(wc); got != tc.wantSpot {
+				t.Errorf("TargetsSpot() = %v, want %v", got, tc.wantSpot)
+			}
+			if got := IsGKESpotManaged(wc); got != tc.wantManaged {
+				t.Errorf("IsGKESpotManaged() = %v, want %v", got, tc.wantManaged)
+			}
+		})
+	}
+}
