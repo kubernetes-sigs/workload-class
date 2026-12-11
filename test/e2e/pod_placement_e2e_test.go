@@ -56,6 +56,9 @@ const (
 	consistentlyDuration = 8 * time.Second
 	consistentlyInterval = 2 * time.Second
 
+	// unschedulableLabel is used as a nodeSelector to keep "existing" Pods Pending without a node.
+	unschedulableLabel = "e2e.workloads.x-k8s.io/unschedulable"
+
 	placementForbiddenGuardrailYAML = `
 apiVersion: workloads.x-k8s.io/v1alpha1
 kind: WorkloadClassGuardrail
@@ -155,6 +158,10 @@ func inNamespace(ns string) podOpt {
 	return func(p *corev1.Pod) { p.Namespace = ns }
 }
 
+func onNode(nodeName string) podOpt {
+	return func(p *corev1.Pod) { p.Spec.NodeName = nodeName }
+}
+
 func withNodeSelector(key, value string) podOpt {
 	return func(p *corev1.Pod) {
 		if p.Spec.NodeSelector == nil {
@@ -174,6 +181,11 @@ func asPendingSpotPod() podOpt {
 		withNodeSelector(gkeSpotLabel, "true")(p)
 		withSpotTolerationOpt()(p)
 	}
+}
+
+// asPendingOnDemandPod makes the Pod look like an unscheduled Pod that was not targeted for Spot.
+func asPendingOnDemandPod() podOpt {
+	return withNodeSelector(unschedulableLabel, "true")
 }
 
 func withRequiredNodeAffinity(terms ...corev1.NodeSelectorTerm) podOpt {
@@ -475,6 +487,19 @@ var _ = Describe("Pod Placement Webhook", Ordered, func() {
 		}, consistentlyDuration, consistentlyInterval).Should(Succeed())
 	}
 
+	// expectPreferredSpotConsistently waits until Pods prefer Spot, then asserts they keep doing so while
+	// the webhook's cache has time to observe the existing Pods that might (incorrectly) flip them to
+	// On-Demand.
+	expectPreferredSpotConsistently := func(app string) {
+		GinkgoHelper()
+		Eventually(func(g Gomega) {
+			expectPreferredSpot(g, admitProbePod(g, newPlacementPod(app)))
+		}).Should(Succeed())
+		Consistently(func(g Gomega) {
+			expectPreferredSpot(g, admitProbePod(g, newPlacementPod(app)))
+		}, consistentlyDuration, consistentlyInterval).Should(Succeed())
+	}
+
 	Context("When the Pod should not be mutated", func() {
 		It("does not mutate Pods that match no WorkloadClass", func() {
 			expectPodsNotMutated(func() *corev1.Pod { return newPlacementPod("no-match") })
@@ -658,6 +683,227 @@ var _ = Describe("Pod Placement Webhook", Ordered, func() {
 			Eventually(func(g Gomega) {
 				expectOnDemandPlacement(g, admitProbePod(g, newPlacementPod(app)))
 			}).Should(Succeed())
+		})
+	})
+
+	Context("When the WorkloadClass has a SpotRatio below 100%", func() {
+		It("places the Pod on Spot while the Spot share is below the target ratio", func() {
+			const app = "spot-ratio-below"
+			// Existing Pods are created before the WorkloadClass so they are not mutated themselves.
+			By("creating 1 Spot and 1 On-Demand existing Pod (next Pod: 1/3 Spot < 50%)")
+			createExistingPod(newPlacementPod(app, asPendingSpotPod()))
+			createExistingPod(newPlacementPod(app, asPendingOnDemandPod()))
+
+			Expect(applyObject(newPlacementPolicy(workloadsv1alpha1.GKESpotPlacementPolicySpec{}))).To(Succeed())
+			Expect(applyObject(newPlacementWorkloadClass(app,
+				&workloadsv1alpha1.CapacityStrategy{SpotRatio: "50%"}, withSpotPolicyRef()))).To(Succeed())
+			expectWorkloadClassReady(app, placementNS, true)
+
+			Eventually(func(g Gomega) {
+				expectRequiredSpot(g, admitProbePod(g, newPlacementPod(app)))
+			}).Should(Succeed())
+		})
+
+		It("places the Pod on On-Demand once the target ratio is met", func() {
+			const app = "spot-ratio-met"
+			By("creating 2 Spot and 1 On-Demand existing Pods (next Pod: 2/4 Spot is not < 50%)")
+			createExistingPod(newPlacementPod(app, asPendingSpotPod()))
+			createExistingPod(newPlacementPod(app, asPendingSpotPod()))
+			createExistingPod(newPlacementPod(app, asPendingOnDemandPod()))
+
+			Expect(applyObject(newPlacementPolicy(workloadsv1alpha1.GKESpotPlacementPolicySpec{}))).To(Succeed())
+			Expect(applyObject(newPlacementWorkloadClass(app,
+				&workloadsv1alpha1.CapacityStrategy{SpotRatio: "50%"}, withSpotPolicyRef()))).To(Succeed())
+			expectWorkloadClassReady(app, placementNS, true)
+
+			Eventually(func(g Gomega) {
+				expectOnDemandPlacement(g, admitProbePod(g, newPlacementPod(app)))
+			}).Should(Succeed())
+		})
+
+		It("judges a scheduled Pod by its node rather than its Spot targeting", func() {
+			const app = "spot-ratio-node"
+			By("creating a Spot-targeted Pod bound to a non-Spot node (counts as On-Demand; next Pod: 0/2 Spot < 50%)")
+			createExistingPod(newPlacementPod(app, withSpotTolerationOpt(), onNode(nodeName)))
+
+			Expect(applyObject(newPlacementPolicy(workloadsv1alpha1.GKESpotPlacementPolicySpec{
+				Reversion: workloadsv1alpha1.SpotReversionPolicy{Action: workloadsv1alpha1.LazyReversionAction},
+			}))).To(Succeed())
+			Expect(applyObject(newPlacementWorkloadClass(app,
+				&workloadsv1alpha1.CapacityStrategy{SpotRatio: "50%"}, withSpotPolicyRef()))).To(Succeed())
+			expectWorkloadClassReady(app, placementNS, true)
+
+			Eventually(func(g Gomega) {
+				expectRequiredSpot(g, admitProbePod(g, newPlacementPod(app)))
+			}).Should(Succeed())
+		})
+	})
+
+	Context("When the workload has fallen back to On-Demand", func() {
+		fallbackStrategy := func() *workloadsv1alpha1.CapacityStrategy {
+			return &workloadsv1alpha1.CapacityStrategy{FallbackAction: workloadsv1alpha1.FallbackActionFallbackToOnDemand}
+		}
+
+		It("keeps new Pods on On-Demand when reversion is None", func() {
+			const app = "fallback-none"
+			By("creating a Spot-targeted Pod running on a non-Spot node")
+			createExistingPod(newPlacementPod(app, withSpotTolerationOpt(), onNode(nodeName)))
+
+			Expect(applyObject(newPlacementPolicy(workloadsv1alpha1.GKESpotPlacementPolicySpec{
+				Reversion: workloadsv1alpha1.SpotReversionPolicy{Action: workloadsv1alpha1.NoneReversionAction},
+			}))).To(Succeed())
+			Expect(applyObject(newPlacementWorkloadClass(app, fallbackStrategy(), withSpotPolicyRef()))).To(Succeed())
+			expectWorkloadClassReady(app, placementNS, true)
+
+			Eventually(func(g Gomega) {
+				expectOnDemandPlacement(g, admitProbePod(g, newPlacementPod(app)))
+			}).Should(Succeed())
+		})
+
+		It("targets Spot again when reversion is Lazy", func() {
+			const app = "fallback-lazy"
+			By("creating a Spot-targeted Pod running on a non-Spot node")
+			createExistingPod(newPlacementPod(app, withSpotTolerationOpt(), onNode(nodeName)))
+
+			Expect(applyObject(newPlacementPolicy(workloadsv1alpha1.GKESpotPlacementPolicySpec{
+				Reversion: workloadsv1alpha1.SpotReversionPolicy{Action: workloadsv1alpha1.LazyReversionAction},
+			}))).To(Succeed())
+			Expect(applyObject(newPlacementWorkloadClass(app, fallbackStrategy(), withSpotPolicyRef()))).To(Succeed())
+			expectWorkloadClassReady(app, placementNS, true)
+
+			expectPreferredSpotConsistently(app)
+		})
+
+		It("does not treat the workload as in fallback when Spot-targeted Pods run on Spot nodes", func() {
+			const app = "fallback-on-spot"
+			By("labeling the node as a Spot node")
+			_, err := utils.Run(exec.Command("kubectl", "label", "--overwrite", "node", nodeName, gkeSpotLabel+"=true"))
+			Expect(err).NotTo(HaveOccurred())
+
+			By("creating a Spot-targeted Pod running on the Spot node")
+			createExistingPod(newPlacementPod(app, withSpotTolerationOpt(), onNode(nodeName)))
+
+			Expect(applyObject(newPlacementPolicy(workloadsv1alpha1.GKESpotPlacementPolicySpec{
+				Reversion: workloadsv1alpha1.SpotReversionPolicy{Action: workloadsv1alpha1.NoneReversionAction},
+			}))).To(Succeed())
+			Expect(applyObject(newPlacementWorkloadClass(app, fallbackStrategy(), withSpotPolicyRef()))).To(Succeed())
+			expectWorkloadClassReady(app, placementNS, true)
+
+			expectPreferredSpotConsistently(app)
+		})
+
+		It("latches InFallback for reversion None after the fallback Pod is gone, and releases it at zero Pods", func() {
+			const app = "fallback-condition"
+			By("creating a Spot-targeted Pod on a non-Spot node and another active Pod of the workload")
+			fallbackPod := createExistingPod(newPlacementPod(app, withSpotTolerationOpt(), onNode(nodeName)))
+			remainingPod := createExistingPod(newPlacementPod(app, asPendingOnDemandPod()))
+
+			Expect(applyObject(newPlacementPolicy(workloadsv1alpha1.GKESpotPlacementPolicySpec{
+				Reversion: workloadsv1alpha1.SpotReversionPolicy{Action: workloadsv1alpha1.NoneReversionAction},
+			}))).To(Succeed())
+			Expect(applyObject(newPlacementWorkloadClass(app, fallbackStrategy(), withSpotPolicyRef()))).To(Succeed())
+			expectWorkloadClassReady(app, placementNS, true)
+
+			By("verifying the controller reports InFallback=True")
+			expectWorkloadClassCondition(app, placementNS, workloadsv1alpha1.ConditionTypeInFallback, "True")
+
+			By("deleting the fallback Pod, so only the InFallback condition records the fallback")
+			forceDeletePod(placementNS, fallbackPod.Name)
+
+			By("verifying InFallback stays latched and new Pods stay on On-Demand")
+			Consistently(func(g Gomega) {
+				status, err := getConditionField(
+					"workloadclass", app, placementNS, workloadsv1alpha1.ConditionTypeInFallback, "status")
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(status).To(Equal("True"))
+				expectOnDemandPlacement(g, admitProbePod(g, newPlacementPod(app)))
+			}, consistentlyDuration, consistentlyInterval).Should(Succeed())
+
+			By("deleting the remaining Pod so the workload scales to zero")
+			forceDeletePod(placementNS, remainingPod.Name)
+			expectWorkloadClassCondition(app, placementNS, workloadsv1alpha1.ConditionTypeInFallback, "False")
+
+			Eventually(func(g Gomega) {
+				expectPreferredSpot(g, admitProbePod(g, newPlacementPod(app)))
+			}).Should(Succeed())
+		})
+	})
+
+	Context("When the WorkloadClass has no InfrastructureProfileRef", func() {
+		It("pins the Pod to On-Demand when Type is OnDemand", func() {
+			const app = "noref-on-demand"
+			Expect(applyObject(newPlacementWorkloadClass(app,
+				&workloadsv1alpha1.CapacityStrategy{Type: workloadsv1alpha1.SpotPlacementTypeOnDemand}))).To(Succeed())
+			expectWorkloadClassReady(app, placementNS, false)
+
+			Eventually(func(g Gomega) {
+				expectOnDemandPlacement(g, admitProbePod(g, newPlacementPod(app, asPendingSpotPod())))
+			}).Should(Succeed())
+		})
+
+		It("requires Spot with default settings when FallbackAction is Fail", func() {
+			const app = "noref-spot-fail"
+			Expect(applyObject(newPlacementWorkloadClass(app, &workloadsv1alpha1.CapacityStrategy{}))).To(Succeed())
+			expectWorkloadClassReady(app, placementNS, false)
+
+			Eventually(func(g Gomega) {
+				pod := admitProbePod(g, newPlacementPod(app))
+				expectRequiredSpot(g, pod)
+				g.Expect(pod.Spec.NodeSelector).NotTo(HaveKey(gkeComputeClassLabel))
+				g.Expect(requiredNodeTerms(pod)).To(BeEmpty())
+			}).Should(Succeed())
+		})
+
+		It("prefers Spot without machine family restrictions when FallbackAction is FallbackToOnDemand", func() {
+			const app = "noref-spot-fallback"
+			Expect(applyObject(newPlacementWorkloadClass(app,
+				&workloadsv1alpha1.CapacityStrategy{
+					FallbackAction: workloadsv1alpha1.FallbackActionFallbackToOnDemand,
+				}))).To(Succeed())
+			expectWorkloadClassReady(app, placementNS, false)
+
+			Eventually(func(g Gomega) {
+				pod := admitProbePod(g, newPlacementPod(app))
+				expectPreferredSpot(g, pod)
+				g.Expect(requiredNodeTerms(pod)).To(BeEmpty())
+			}).Should(Succeed())
+		})
+
+		It("treats reversion as Lazy and targets Spot even when the workload is in fallback", func() {
+			const app = "noref-fallback"
+			By("creating a Spot-targeted Pod running on a non-Spot node")
+			createExistingPod(newPlacementPod(app, withSpotTolerationOpt(), onNode(nodeName)))
+
+			Expect(applyObject(newPlacementWorkloadClass(app,
+				&workloadsv1alpha1.CapacityStrategy{
+					FallbackAction: workloadsv1alpha1.FallbackActionFallbackToOnDemand,
+				}))).To(Succeed())
+			expectWorkloadClassReady(app, placementNS, false)
+
+			expectPreferredSpotConsistently(app)
+		})
+
+		It("applies the SpotRatio using existing Pods", func() {
+			const app = "noref-ratio"
+			By("creating 1 Spot existing Pod (next Pod: 1/2 Spot is not < 50%)")
+			createExistingPod(newPlacementPod(app, asPendingSpotPod()))
+
+			Expect(applyObject(newPlacementWorkloadClass(
+				app, &workloadsv1alpha1.CapacityStrategy{SpotRatio: "50%"}))).To(Succeed())
+			expectWorkloadClassReady(app, placementNS, false)
+
+			Eventually(func(g Gomega) {
+				expectOnDemandPlacement(g, admitProbePod(g, newPlacementPod(app)))
+			}).Should(Succeed())
+		})
+
+		It("does not mutate Pods when a guardrail invalidates the CapacityStrategy", func() {
+			const app = "noref-forbidden"
+			Eventually(func() error { return applyManifest(placementForbiddenGuardrailYAML) }).Should(Succeed())
+			Expect(applyObject(newPlacementWorkloadClass(app, &workloadsv1alpha1.CapacityStrategy{}))).To(Succeed())
+			expectWorkloadClassCondition(app, placementNS, workloadsv1alpha1.ConditionTypePlacementValidated, "False")
+
+			expectPodsNotMutated(func() *corev1.Pod { return newPlacementPod(app) })
 		})
 	})
 
