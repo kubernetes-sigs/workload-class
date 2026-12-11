@@ -63,6 +63,10 @@ func (r *WorkloadClassGuardrailReconciler) validate(ctx context.Context, g *work
 		log.Error(err, "validation of DaysOfWeek failed")
 		violations = append(violations, err.Error())
 	}
+	if placementViolations := utils.ValidatePlacementConstraints(g.Spec.Constraints.Placement); len(placementViolations) > 0 {
+		log.Info("validation of placement constraints failed", "violations", placementViolations)
+		violations = append(violations, placementViolations...)
+	}
 
 	return condition(violations)
 }

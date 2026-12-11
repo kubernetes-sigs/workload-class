@@ -5,25 +5,34 @@ metadata:
   name: manager-role
 rules:
 - apiGroups:
-  - workloads.x-k8s.io
+  - ""
   resources:
-  - workloadclasses
+  - configmaps
+  - namespaces
+  - nodes
+  - pods
   verbs:
   - get
   - list
   - watch
 - apiGroups:
-  - workloads.x-k8s.io
+  - ""
   resources:
-  - workloadclasses/status
-  - workloadclassguardrails/status
+  - pods/eviction
   verbs:
-  - get
+  - create
+- apiGroups:
+  - ""
+  - events.k8s.io
+  resources:
+  - events
+  verbs:
+  - create
   - patch
-  - update
 - apiGroups:
   - workloads.x-k8s.io
   resources:
+  - gkespotplacementpolicies
   - workloadclassguardrails
   verbs:
   - create
@@ -36,6 +45,25 @@ rules:
 - apiGroups:
   - workloads.x-k8s.io
   resources:
+  - gkespotplacementpolicies/finalizers
   - workloadclassguardrails/finalizers
   verbs:
   - update
+- apiGroups:
+  - workloads.x-k8s.io
+  resources:
+  - gkespotplacementpolicies/status
+  - workloadclasses/status
+  - workloadclassguardrails/status
+  verbs:
+  - get
+  - patch
+  - update
+- apiGroups:
+  - workloads.x-k8s.io
+  resources:
+  - workloadclasses
+  verbs:
+  - get
+  - list
+  - watch
