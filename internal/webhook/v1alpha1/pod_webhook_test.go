@@ -167,7 +167,7 @@ var _ = Describe("Pod Webhook", func() {
 		It("does not write CapacityStrategy defaults back into the (cached) WorkloadClass", func() {
 			wlc := newWorkloadClass(&workloadsv1alpha1.CapacityStrategy{}, readyConditions())
 			pod := newIncomingPod()
-			Expect(mutatePodPlacement(pod, wlc, nil)).To(Succeed())
+			Expect(newDefaulter().mutatePodPlacement(testCtx, pod, wlc, nil)).To(Succeed())
 
 			Expect(pod.Spec.NodeSelector).To(HaveKeyWithValue(SpotLabelKey, SpotLabelValue))
 			Expect(wlc.Spec.CapacityStrategy.Type).To(BeEmpty())
@@ -208,9 +208,57 @@ var _ = Describe("Pod Webhook", func() {
 			Expect(pod.Spec.NodeSelector).To(HaveKeyWithValue(ComputeClassLabelKey, "spot-first"))
 		})
 
+		It("keeps Pods on On-Demand when reversion is None and the workload is in fallback", func() {
+			wlc := newWorkloadClass(&workloadsv1alpha1.CapacityStrategy{FallbackAction: workloadsv1alpha1.FallbackActionFallbackToOnDemand}, readyConditions())
+			policy := newSpotPolicy(workloadsv1alpha1.GKESpotPlacementPolicySpec{Reversion: workloadsv1alpha1.SpotReversionPolicy{Action: workloadsv1alpha1.NoneReversionAction}})
+			// A Spot-targeted Pod running on an On-Demand node indicates fallback.
+			existing := newExistingPod("batch-0", "od-node", true)
+			pod := newIncomingPod()
+			Expect(newDefaulter(wlc, policy, existing, newNode("od-node", false)).Default(testCtx, pod)).To(Succeed())
+
+			expectOnDemand(pod)
+		})
+
+		It("targets Spot when reversion is Lazy even if the workload is in fallback", func() {
+			wlc := newWorkloadClass(&workloadsv1alpha1.CapacityStrategy{FallbackAction: workloadsv1alpha1.FallbackActionFallbackToOnDemand}, readyConditions())
+			policy := newSpotPolicy(workloadsv1alpha1.GKESpotPlacementPolicySpec{Reversion: workloadsv1alpha1.SpotReversionPolicy{Action: workloadsv1alpha1.LazyReversionAction}})
+			existing := newExistingPod("batch-0", "od-node", true)
+			pod := newIncomingPod()
+			Expect(newDefaulter(wlc, policy, existing, newNode("od-node", false)).Default(testCtx, pod)).To(Succeed())
+
+			Expect(utils.IsPodTargetedForSpot(pod)).To(BeTrue())
+		})
 	})
 
 	Context("When the WorkloadClass has a SpotRatio below 100%", func() {
+		It("places the Pod on Spot while below the target ratio", func() {
+			wlc := newWorkloadClass(&workloadsv1alpha1.CapacityStrategy{SpotRatio: "50%"}, readyConditions())
+			// 1 Spot of 2 existing -> 1/3 < 50%, so the next Pod goes to Spot.
+			objs := []client.Object{
+				wlc, newSpotPolicy(workloadsv1alpha1.GKESpotPlacementPolicySpec{}),
+				newExistingPod("batch-0", "spot-node", true), newExistingPod("batch-1", "od-node", false),
+				newNode("spot-node", true), newNode("od-node", false),
+			}
+			pod := newIncomingPod()
+			Expect(newDefaulter(objs...).Default(testCtx, pod)).To(Succeed())
+
+			Expect(utils.IsPodTargetedForSpot(pod)).To(BeTrue())
+		})
+
+		It("places the Pod on On-Demand once the target ratio is met", func() {
+			wlc := newWorkloadClass(&workloadsv1alpha1.CapacityStrategy{SpotRatio: "50%"}, readyConditions())
+			// 2 Spot of 3 existing -> 2/4 is not < 50%, so the next Pod goes to On-Demand.
+			objs := []client.Object{
+				wlc, newSpotPolicy(workloadsv1alpha1.GKESpotPlacementPolicySpec{}),
+				newExistingPod("batch-0", "spot-node", true), newExistingPod("batch-1", "spot-node", true),
+				newExistingPod("batch-2", "od-node", false),
+				newNode("spot-node", true), newNode("od-node", false),
+			}
+			pod := newIncomingPod()
+			Expect(newDefaulter(objs...).Default(testCtx, pod)).To(Succeed())
+
+			expectOnDemand(pod)
+		})
 
 		It("places all Pods on On-Demand when SpotRatio is 0%", func() {
 			wlc := newWorkloadClass(&workloadsv1alpha1.CapacityStrategy{SpotRatio: "0%"}, readyConditions())
@@ -233,6 +281,27 @@ var _ = Describe("Pod Webhook", func() {
 			Expect(pod.Spec.NodeSelector).NotTo(HaveKey(ComputeClassLabelKey))
 		})
 
+		It("does not inherit policy CustomComputeClass on spotRatio=0 or Reversion=None fallback stickiness", func() {
+			policy := newSpotPolicy(workloadsv1alpha1.GKESpotPlacementPolicySpec{CustomComputeClass: "spot-first"})
+
+			ratioZeroPod := newIncomingPod()
+			ratioZeroWC := newWorkloadClass(&workloadsv1alpha1.CapacityStrategy{Type: workloadsv1alpha1.SpotPlacementTypeSpot, SpotRatio: "0%"}, readyConditions())
+			Expect(newDefaulter(ratioZeroWC, policy).Default(testCtx, ratioZeroPod)).To(Succeed())
+			expectOnDemand(ratioZeroPod)
+			Expect(ratioZeroPod.Spec.NodeSelector).NotTo(HaveKey(ComputeClassLabelKey))
+
+			inFallback := append(readyConditions(), metav1.Condition{
+				Type: workloadsv1alpha1.ConditionTypeInFallback, Status: metav1.ConditionTrue, Reason: workloadsv1alpha1.ReasonFallbackActive,
+			})
+			stickyPod := newIncomingPod()
+			stickyWC := newWorkloadClass(&workloadsv1alpha1.CapacityStrategy{
+				Type:           workloadsv1alpha1.SpotPlacementTypeSpot,
+				FallbackAction: workloadsv1alpha1.FallbackActionFallbackToOnDemand,
+			}, inFallback)
+			Expect(newDefaulter(stickyWC, policy).Default(testCtx, stickyPod)).To(Succeed())
+			expectOnDemand(stickyPod)
+			Expect(stickyPod.Spec.NodeSelector).NotTo(HaveKey(ComputeClassLabelKey))
+		})
 	})
 
 	Context("When the WorkloadClass has no InfrastructureProfileRef", func() {
@@ -269,6 +338,15 @@ var _ = Describe("Pod Webhook", func() {
 			Expect(utils.IsPodTargetedForSpot(pod)).To(BeTrue())
 			Expect(pod.Spec.Affinity.NodeAffinity.PreferredDuringSchedulingIgnoredDuringExecution).To(HaveLen(1))
 			Expect(requiredTerms(pod)).To(BeEmpty())
+		})
+
+		It("treats reversion as Lazy and targets Spot even if the workload is in fallback", func() {
+			wlc := newNoRefWorkloadClass(&workloadsv1alpha1.CapacityStrategy{FallbackAction: workloadsv1alpha1.FallbackActionFallbackToOnDemand}, validatedOnly())
+			existing := newExistingPod("batch-0", "od-node", true)
+			pod := newIncomingPod()
+			Expect(newDefaulter(wlc, existing, newNode("od-node", false)).Default(testCtx, pod)).To(Succeed())
+
+			Expect(utils.IsPodTargetedForSpot(pod)).To(BeTrue())
 		})
 
 		It("does nothing when PlacementValidated is not True", func() {

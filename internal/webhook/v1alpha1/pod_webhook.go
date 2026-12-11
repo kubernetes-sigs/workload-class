@@ -45,6 +45,7 @@ func SetupPodWebhookWithManager(mgr ctrl.Manager) error {
 }
 
 // +kubebuilder:webhook:path=/mutate-pod-placement,mutating=true,failurePolicy=fail,sideEffects=None,groups="",resources=pods,verbs=create,versions=v1,name=mpod-v1.kb.io,admissionReviewVersions=v1
+// +kubebuilder:rbac:groups="",resources=nodes,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=pods;namespaces,verbs=get;list;watch
 // +kubebuilder:rbac:groups=workloads.x-k8s.io,resources=workloadclasses;gkespotplacementpolicies,verbs=get;list;watch
 
@@ -135,7 +136,7 @@ func (d *PodPlacementDefaulter) Default(ctx context.Context, pod *corev1.Pod) er
 		log = log.WithValues("gkeSpotPlacementPolicy", spotPolicy.Name)
 	}
 
-	if err := mutatePodPlacement(pod, bestWLC, spotPolicy); err != nil {
+	if err := d.mutatePodPlacement(ctx, pod, bestWLC, spotPolicy); err != nil {
 		log.Error(err, "Failed to compute Pod placement; Pod will not be mutated")
 		return nil
 	}
@@ -154,9 +155,12 @@ func (d *PodPlacementDefaulter) fetchSpotPlacementPolicy(ctx context.Context, ip
 
 // mutatePodPlacement applies Spot or On-Demand placement to the Pod based on the WorkloadClass
 // CapacityStrategy and, if referenced, the GKESpotPlacementPolicy (spotPolicy may be nil):
-//   - Type OnDemand, or a SpotRatio of 0%: the Pod is pinned to On-Demand nodes.
+//   - Type OnDemand: the Pod is pinned to On-Demand nodes.
+//   - Reversion None + FallbackToOnDemand + workload already in fallback: the Pod stays on On-Demand.
+//   - SpotRatio < 100%: the Pod is placed on Spot while the existing Spot count is below SpotRatio of the
+//     workload's Pods (including this one); otherwise it is placed on On-Demand.
 //   - Otherwise the Pod targets Spot, either strictly (Fail) or preferentially (FallbackToOnDemand).
-func mutatePodPlacement(pod *corev1.Pod, wlc *workloadsv1alpha1.WorkloadClass, spotPolicy *workloadsv1alpha1.GKESpotPlacementPolicy) error {
+func (d *PodPlacementDefaulter) mutatePodPlacement(ctx context.Context, pod *corev1.Pod, wlc *workloadsv1alpha1.WorkloadClass, spotPolicy *workloadsv1alpha1.GKESpotPlacementPolicy) error {
 	cs := wlc.Spec.CapacityStrategy
 
 	// wlc comes from the informer cache, so defaults are applied to locals rather than written back into it.
@@ -181,6 +185,59 @@ func mutatePodPlacement(pod *corev1.Pod, wlc *workloadsv1alpha1.WorkloadClass, s
 	fallbackAction := cs.FallbackAction
 	if fallbackAction == "" {
 		fallbackAction = workloadsv1alpha1.FallbackActionFail
+	}
+
+	// Without a GKESpotPlacementPolicy there is no reversion configuration; treat it as Lazy so new Pods
+	// target Spot again (no fallback stickiness). With a policy, an unset action defaults to None.
+	reversionAction := workloadsv1alpha1.LazyReversionAction
+	if spotPolicy != nil {
+		reversionAction = spotPolicy.Spec.Reversion.Action
+		if reversionAction == "" {
+			reversionAction = workloadsv1alpha1.NoneReversionAction
+		}
+	}
+
+	var (
+		counts       existingPodCounts
+		countsLoaded bool
+		countsErr    error
+	)
+	getCounts := func() (existingPodCounts, error) {
+		if !countsLoaded {
+			counts, countsErr = d.countWorkloadClassPods(ctx, pod, wlc, spotPolicy)
+			countsLoaded = true
+		}
+		return counts, countsErr
+	}
+
+	// If reversion action is None and the workload has already fallen back to On-Demand,
+	// keep new/recreated Pods on On-Demand permanently after fallback.
+	if reversionAction == workloadsv1alpha1.NoneReversionAction &&
+		fallbackAction == workloadsv1alpha1.FallbackActionFallbackToOnDemand {
+		inFallback := meta.IsStatusConditionTrue(wlc.Status.Conditions, workloadsv1alpha1.ConditionTypeInFallback)
+		if !inFallback {
+			c, err := getCounts()
+			if err != nil {
+				podlog.Error(err, "Failed to list Pods to determine fallback state", "workloadClass", wlc.Name, "namespace", pod.Namespace)
+			} else {
+				inFallback = c.fallback > 0
+			}
+		}
+		if inFallback {
+			mutateForOnDemand(pod)
+			return nil
+		}
+	}
+
+	if spotRatio < 100 {
+		c, err := getCounts()
+		if err != nil {
+			podlog.Error(err, "Failed to list Pods to compute Spot ratio", "workloadClass", wlc.Name, "namespace", pod.Namespace)
+		}
+		if !utils.ShouldUseSpot(c.effectiveSpot, c.total, spotRatio) {
+			mutateForOnDemand(pod)
+			return nil
+		}
 	}
 
 	mutateForSpot(pod, fallbackAction, spotPolicy)

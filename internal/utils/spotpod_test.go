@@ -20,6 +20,7 @@ import (
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
 func spotToleration() corev1.Toleration {
@@ -70,5 +71,18 @@ func TestIsPodTargetedForSpot(t *testing.T) {
 	}
 	if IsPodTargetedForSpot(nil) {
 		t.Errorf("expected nil Pod not to be targeted for Spot")
+	}
+}
+
+func TestIsSpotNode(t *testing.T) {
+	spot := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{SpotLabelKey: SpotLabelValue}}}
+	if !IsSpotNode(spot) {
+		t.Errorf("expected labeled node to be Spot")
+	}
+	if IsSpotNode(&corev1.Node{}) {
+		t.Errorf("expected unlabeled node not to be Spot")
+	}
+	if IsSpotNode(nil) {
+		t.Errorf("expected nil node not to be Spot")
 	}
 }

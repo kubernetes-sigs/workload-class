@@ -19,8 +19,11 @@ package utils
 import (
 	"context"
 	"fmt"
+	"slices"
 
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	workloadsv1alpha1 "sigs.k8s.io/workload-class/api/v1alpha1"
@@ -42,4 +45,53 @@ func BestMatchWorkloadClass(ctx context.Context, c client.Reader, pod *corev1.Po
 		return nil, fmt.Errorf("failed to list WorkloadClasses: %w", err)
 	}
 	return SelectorBestMatch(pod, wcs.Items), nil
+}
+
+// GovernedPods returns the Pods in the WorkloadClass namespace whose best match is the WorkloadClass (see
+// BestMatchWorkloadClassForPod), including inactive Pods.
+//
+// If the Namespace enforces a WorkloadClass, every Pod in it is governed by the enforced WorkloadClass and no other.
+// Otherwise, the Pods selected by the PodSelector are listed (a nil PodSelector selects no Pods) and those governed
+// by an older overlapping WorkloadClass are dropped. wc itself is always a candidate, even if the cache has not
+// observed it yet.
+func GovernedPods(ctx context.Context, c client.Reader, wc *workloadsv1alpha1.WorkloadClass) ([]corev1.Pod, error) {
+	enforcedWC, enforced, err := NamespaceEnforcedWorkloadClass(ctx, c, wc.Namespace)
+	if err != nil {
+		return nil, err
+	}
+
+	selector := labels.Everything()
+	if enforced {
+		if enforcedWC == nil || enforcedWC.Name != wc.Name {
+			return nil, nil
+		}
+	} else {
+		if wc.Spec.PodSelector == nil {
+			return nil, nil
+		}
+		if selector, err = metav1.LabelSelectorAsSelector(wc.Spec.PodSelector); err != nil {
+			return nil, fmt.Errorf("invalid podSelector: %w", err)
+		}
+	}
+
+	pods := &corev1.PodList{}
+	if err := c.List(ctx, pods, client.InNamespace(wc.Namespace), client.MatchingLabelsSelector{Selector: selector}); err != nil {
+		return nil, fmt.Errorf("failed to list Pods: %w", err)
+	}
+	if enforced || len(pods.Items) == 0 {
+		return pods.Items, nil
+	}
+
+	workloadClasses := &workloadsv1alpha1.WorkloadClassList{}
+	if err := c.List(ctx, workloadClasses, client.InNamespace(wc.Namespace)); err != nil {
+		return nil, fmt.Errorf("failed to list WorkloadClasses: %w", err)
+	}
+	candidates := slices.DeleteFunc(workloadClasses.Items, func(other workloadsv1alpha1.WorkloadClass) bool {
+		return other.Name == wc.Name
+	})
+	candidates = append(candidates, *wc)
+	return slices.DeleteFunc(pods.Items, func(pod corev1.Pod) bool {
+		bestMatch := SelectorBestMatch(&pod, candidates)
+		return bestMatch == nil || bestMatch.Name != wc.Name
+	}), nil
 }
