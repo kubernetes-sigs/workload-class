@@ -1,0 +1,11 @@
+apiVersion: workloads.x-k8s.io/v1alpha1
+kind: GKESpotPlacementPolicy
+metadata:
+  name: gke-spot-balanced
+spec:
+  fallbackAllowedMachineFamilies:
+    - e2
+    - n2d
+  reversion:
+    action: Active
+    minDurationOnFallback: 15m
