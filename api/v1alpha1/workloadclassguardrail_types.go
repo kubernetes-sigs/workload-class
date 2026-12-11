@@ -17,6 +17,7 @@ limitations under the License.
 package v1alpha1
 
 import (
+	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
@@ -26,6 +27,33 @@ import (
 type Constraints struct {
 	// Disruption defines the constraints within which WorkloadClasses can set disruption policies.
 	Disruption Disruption `json:"disruption"`
+
+	// Placement defines the constraints within which WorkloadClasses can set placement intent
+	// (spec.capacityStrategy and spec.infrastructureProfileRef), as a list of constraints for
+	// placement plugin controllers (e.g., "gke-spot-placement").
+	// +optional
+	// +listType=map
+	// +listMapKey=name
+	Placement []PluginConstraint `json:"placement,omitempty"`
+}
+
+// PluginConstraint defines constraints for a specific plugin controller.
+type PluginConstraint struct {
+	// Name identifies the target plugin controller (e.g., "gke-spot-placement").
+	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=63
+	Name string `json:"name"`
+
+	// AllowedConfigTemplate optionally specifies a policy template name (e.g., "K8sAllowedSpotRatio").
+	// +optional
+	AllowedConfigTemplate string `json:"allowedConfigTemplate,omitempty"`
+
+	// Parameters holds plugin-specific guardrail parameters as an arbitrary JSON/YAML object.
+	// +optional
+	// +kubebuilder:pruning:PreserveUnknownFields
+	// +kubebuilder:validation:Type=object
+	Parameters *apiextensionsv1.JSON `json:"parameters,omitempty"`
 }
 
 // Disruption defines the constraints within which WorkloadClasses can set disruption policies.
