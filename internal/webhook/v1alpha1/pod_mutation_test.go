@@ -33,10 +33,14 @@ const (
 	testPolicyName = "spot-policy"
 )
 
+// newSpotPolicy returns a GKESpotPlacementPolicy that the GKESpotPlacementPolicy controller has validated.
 func newSpotPolicy(spec workloadsv1alpha1.GKESpotPlacementPolicySpec) *workloadsv1alpha1.GKESpotPlacementPolicy {
 	return &workloadsv1alpha1.GKESpotPlacementPolicy{
 		ObjectMeta: metav1.ObjectMeta{Name: testPolicyName},
 		Spec:       spec,
+		Status: workloadsv1alpha1.GKESpotPlacementPolicyStatus{Conditions: []metav1.Condition{{
+			Type: workloadsv1alpha1.ConditionTypeValidated, Status: metav1.ConditionTrue, Reason: workloadsv1alpha1.ReasonValidationPassed,
+		}}},
 	}
 }
 func newIncomingPod() *corev1.Pod {
