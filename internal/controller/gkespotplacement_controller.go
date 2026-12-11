@@ -59,6 +59,7 @@ type GKESpotPlacementReconciler struct {
 // +kubebuilder:rbac:groups=workloads.x-k8s.io,resources=workloadclasses,verbs=get;list;watch
 // +kubebuilder:rbac:groups=workloads.x-k8s.io,resources=gkespotplacementpolicies,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch
+// +kubebuilder:rbac:groups="",resources=configmaps;nodes,verbs=get;list;watch
 
 // Reconcile runs the GKE Spot placement runtime loop for a single WorkloadClass.
 //
@@ -100,6 +101,16 @@ func (r *GKESpotPlacementReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			&workloadsv1alpha1.GKESpotPlacementPolicy{}, // Re-evaluate when the referenced policy changes
 			handler.EnqueueRequestsFromMapFunc(r.findWorkloadClassesForPolicy),
 			builder.WithPredicates(predicate.GenerationChangedPredicate{}),
+		).
+		Watches(
+			&corev1.ConfigMap{}, // Re-check Spot capacity when kube-system/cluster-autoscaler-status changes
+			handler.EnqueueRequestsFromMapFunc(r.findWorkloadClassesForClusterAutoscalerStatus),
+			builder.WithPredicates(clusterAutoscalerStatusPredicate()),
+		).
+		Watches(
+			&corev1.Node{}, // Re-check Spot capacity when a Spot node's schedulable+Ready state changes
+			handler.EnqueueRequestsFromMapFunc(r.findWorkloadClassesForSpotNode),
+			builder.WithPredicates(spotNodeReadinessPredicate()),
 		).
 		Watches(
 			&corev1.Pod{}, // Re-evaluate when Pods are bound, terminate, or are deleted
