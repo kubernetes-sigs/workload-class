@@ -23,6 +23,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
@@ -38,7 +39,8 @@ var podlog = logf.Log.WithName("pod-resource")
 func SetupPodWebhookWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewWebhookManagedBy(mgr, &corev1.Pod{}).
 		WithDefaulter(&PodPlacementDefaulter{
-			Client: mgr.GetClient(),
+			Client:   mgr.GetClient(),
+			Recorder: mgr.GetEventRecorder("pod-placement-webhook"),
 		}).
 		WithDefaulterCustomPath("/mutate-pod-placement").
 		Complete()
@@ -47,11 +49,13 @@ func SetupPodWebhookWithManager(mgr ctrl.Manager) error {
 // +kubebuilder:webhook:path=/mutate-pod-placement,mutating=true,failurePolicy=fail,sideEffects=None,groups="",resources=pods,verbs=create,versions=v1,name=mpod-v1.kb.io,admissionReviewVersions=v1
 // +kubebuilder:rbac:groups="",resources=nodes,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=pods;namespaces,verbs=get;list;watch
-// +kubebuilder:rbac:groups=workloads.x-k8s.io,resources=workloadclasses;gkespotplacementpolicies,verbs=get;list;watch
+// +kubebuilder:rbac:groups="";events.k8s.io,resources=events,verbs=create;patch
+// +kubebuilder:rbac:groups=workloads.x-k8s.io,resources=workloadclasses;gkespotplacementpolicies;workloadclassguardrails,verbs=get;list;watch
 
 // PodPlacementDefaulter mutates Pods on creation based on their best-matching WorkloadClass placement policy.
 type PodPlacementDefaulter struct {
-	Client client.Client
+	Client   client.Client
+	Recorder events.EventRecorder
 }
 
 // Default implements webhook.CustomDefaulter so a webhook will be registered for the Kind Pod.
@@ -159,7 +163,9 @@ func (d *PodPlacementDefaulter) fetchSpotPlacementPolicy(ctx context.Context, ip
 //   - Reversion None + FallbackToOnDemand + workload already in fallback: the Pod stays on On-Demand.
 //   - SpotRatio < 100%: the Pod is placed on Spot while the existing Spot count is below SpotRatio of the
 //     workload's Pods (including this one); otherwise it is placed on On-Demand.
-//   - Otherwise the Pod targets Spot, either strictly (Fail) or preferentially (FallbackToOnDemand).
+//   - Otherwise the Pod targets Spot, either strictly (Fail) or preferentially (FallbackToOnDemand). A
+//     FallbackToOnDemand Pod is downgraded to Fail when the workload is in fallback and a guardrail
+//     maxFallbackRatio would be exceeded (see fallbackBudgetExhausted).
 func (d *PodPlacementDefaulter) mutatePodPlacement(ctx context.Context, pod *corev1.Pod, wlc *workloadsv1alpha1.WorkloadClass, spotPolicy *workloadsv1alpha1.GKESpotPlacementPolicy) error {
 	cs := wlc.Spec.CapacityStrategy
 
@@ -238,6 +244,12 @@ func (d *PodPlacementDefaulter) mutatePodPlacement(ctx context.Context, pod *cor
 			mutateForOnDemand(pod)
 			return nil
 		}
+	}
+
+	// Guardrail maxFallbackRatio: once the workload is in fallback and the On-Demand budget is used up, new
+	// Pods must wait for Spot rather than add to the fallback footprint.
+	if fallbackAction == workloadsv1alpha1.FallbackActionFallbackToOnDemand && d.fallbackBudgetExhausted(ctx, pod, wlc, getCounts) {
+		fallbackAction = workloadsv1alpha1.FallbackActionFail
 	}
 
 	mutateForSpot(pod, fallbackAction, spotPolicy)
