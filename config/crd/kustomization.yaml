@@ -4,6 +4,7 @@
 resources:
 - bases/workloads.x-k8s.io_workloadclasses.yaml
 - bases/workloads.x-k8s.io_workloadclassguardrails.yaml
+- bases/workloads.x-k8s.io_gkespotplacementpolicies.yaml
 # +kubebuilder:scaffold:crdkustomizeresource
 
 patches:
