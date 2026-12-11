@@ -20,6 +20,7 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
+	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	workloadsv1alpha1 "sigs.k8s.io/workload-class/api/v1alpha1"
@@ -203,6 +204,70 @@ var _ = Describe("WorkloadClassGuardrail Webhook", func() {
 			warnings, err := validator.ValidateCreate(ctx, obj)
 			Expect(err).To(HaveOccurred())
 			Expect(warnings).NotTo(BeEmpty())
+		})
+
+		It("Should deny creation if constraints.placement is invalid", func() {
+			obj = &workloadsv1alpha1.WorkloadClassGuardrail{
+				ObjectMeta: metav1.ObjectMeta{Name: "invalid-placement-guardrail"},
+				Spec: workloadsv1alpha1.WorkloadClassGuardrailSpec{
+					Constraints: workloadsv1alpha1.Constraints{
+						Disruption: workloadsv1alpha1.Disruption{MaxNonDisruptionDurationDays: 10},
+						Placement: []workloadsv1alpha1.PluginConstraint{{
+							Name: workloadsv1alpha1.PluginNameGKESpotPlacement,
+							Parameters: &apiextensionsv1.JSON{
+								Raw: []byte(`{"reversion":{"requiredReversionAction":"None","maxFallbackDuration":"2h"}}`),
+							},
+						}},
+					},
+				},
+			}
+			warnings, err := validator.ValidateCreate(ctx, obj)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("invalid constraints.placement"))
+			Expect(err.Error()).To(ContainSubstring("reversion.maxFallbackDuration cannot be set when reversion.requiredReversionAction is None"))
+			Expect(warnings).NotTo(BeEmpty())
+		})
+
+		It("Should deny an update that makes constraints.placement invalid", func() {
+			oldObj := &workloadsv1alpha1.WorkloadClassGuardrail{
+				ObjectMeta: metav1.ObjectMeta{Name: "placement-guardrail"},
+				Spec: workloadsv1alpha1.WorkloadClassGuardrailSpec{
+					Constraints: workloadsv1alpha1.Constraints{
+						Disruption: workloadsv1alpha1.Disruption{MaxNonDisruptionDurationDays: 10},
+					},
+				},
+			}
+			newObj := oldObj.DeepCopy()
+			newObj.Spec.Constraints.Placement = []workloadsv1alpha1.PluginConstraint{{
+				Name: workloadsv1alpha1.PluginNameGKESpotPlacement,
+				Parameters: &apiextensionsv1.JSON{
+					Raw: []byte(`{"enforcementMode":"InvalidMode"}`),
+				},
+			}}
+			warnings, err := validator.ValidateUpdate(ctx, oldObj, newObj)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring(`invalid enforcementMode "InvalidMode"`))
+			Expect(warnings).NotTo(BeEmpty())
+		})
+
+		It("Should admit a guardrail with valid constraints.placement", func() {
+			obj = &workloadsv1alpha1.WorkloadClassGuardrail{
+				ObjectMeta: metav1.ObjectMeta{Name: "valid-placement-guardrail"},
+				Spec: workloadsv1alpha1.WorkloadClassGuardrailSpec{
+					Constraints: workloadsv1alpha1.Constraints{
+						Disruption: workloadsv1alpha1.Disruption{MaxNonDisruptionDurationDays: 10},
+						Placement: []workloadsv1alpha1.PluginConstraint{{
+							Name: workloadsv1alpha1.PluginNameGKESpotPlacement,
+							Parameters: &apiextensionsv1.JSON{
+								Raw: []byte(`{"enforcementMode":"Required","minSpotRatio":"50%","reversion":{"requiredReversionAction":"Active","maxFallbackDuration":"2h"}}`),
+							},
+						}},
+					},
+				},
+			}
+			warnings, err := validator.ValidateCreate(ctx, obj)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(warnings).To(BeEmpty())
 		})
 	})
 })
