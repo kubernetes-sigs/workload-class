@@ -30,6 +30,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
@@ -52,6 +53,10 @@ const (
 type WorkloadClassReconciler struct {
 	client.Client
 	Scheme *runtime.Scheme
+
+	// APIReader reads the latest WorkloadClass, bypassing the informer cache, when a status update conflicts (e.g.
+	// mgr.GetAPIReader()). If nil, the cached client is used.
+	APIReader client.Reader
 }
 
 // +kubebuilder:rbac:groups=workloads.x-k8s.io,resources=workloadclasses,verbs=get;list;watch
@@ -86,20 +91,61 @@ func (r *WorkloadClassReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 
 	validated := validatedCondition(wc, guardrails.Items)
 	overlap := podSelectorOverlapCondition(wc, overlapping)
-	validatedChanged := meta.SetStatusCondition(&wc.Status.Conditions, validated)
-	overlapChanged := meta.SetStatusCondition(&wc.Status.Conditions, overlap)
-	if !validatedChanged && !overlapChanged {
-		return ctrl.Result{}, nil
-	}
-
-	log.Info("Updating WorkloadClass conditions",
-		"validatedStatus", validated.Status, "validatedReason", validated.Reason,
-		"podSelectorOverlapStatus", overlap.Status, "podSelectorOverlapReason", overlap.Reason)
-	if err := r.Status().Update(ctx, wc); err != nil {
+	stale, err := r.updateStatus(ctx, wc, guardrails.Items, validated, overlap)
+	if err != nil {
 		return ctrl.Result{}, err
 	}
-
+	if stale {
+		log.V(1).Info("WorkloadClass spec changed concurrently, skipping stale status update", "generation", wc.Generation)
+	}
 	return ctrl.Result{}, nil
+}
+
+// updateStatus writes the status conditions that the WorkloadClass controller owns: the given conditions and the
+// PlacementPluginAttached and PlacementValidated conditions.
+//
+// The conditions are applied to the latest WorkloadClass and written with Status().Update, retrying on conflicts, so
+// that conditions written concurrently by placement plugin controllers (PlacementPluginAttached, InFallback) are kept
+// and PlacementValidated is computed from the latest PlacementPluginAttached. Nothing is written if no condition
+// changes. If the spec of the WorkloadClass changed since wc was read, nothing is written and stale is true, since the
+// status would describe an old generation; the spec change requeues the WorkloadClass.
+func (r *WorkloadClassReconciler) updateStatus(
+	ctx context.Context,
+	wc *workloadsv1alpha1.WorkloadClass,
+	guardrails []workloadsv1alpha1.WorkloadClassGuardrail,
+	conds ...metav1.Condition,
+) (stale bool, err error) {
+	generation := wc.Generation
+	err = utils.UpdateWorkloadClassStatus(ctx, r.Client, r.APIReader, wc, func(latest *workloadsv1alpha1.WorkloadClass) bool {
+		stale = latest.Generation != generation
+		if stale {
+			return false
+		}
+		changed := false
+		for _, c := range conds {
+			changed = meta.SetStatusCondition(&latest.Status.Conditions, c) || changed
+		}
+		pluginCond := placementPluginCondition(latest)
+		if pluginCond != nil {
+			changed = meta.SetStatusCondition(&latest.Status.Conditions, *pluginCond) || changed
+		} else {
+			changed = meta.RemoveStatusCondition(&latest.Status.Conditions, workloadsv1alpha1.ConditionTypePlacementPluginAttached) || changed
+		}
+		if placementCond := placementValidatedCondition(ctx, latest, guardrails, pluginCond); placementCond != nil {
+			changed = meta.SetStatusCondition(&latest.Status.Conditions, *placementCond) || changed
+		} else {
+			changed = meta.RemoveStatusCondition(&latest.Status.Conditions, workloadsv1alpha1.ConditionTypePlacementValidated) || changed
+		}
+		if changed {
+			kv := []any{}
+			for _, c := range conds {
+				kv = append(kv, c.Type, c.Reason)
+			}
+			logf.FromContext(ctx).Info("Updating WorkloadClass conditions", kv...)
+		}
+		return changed
+	})
+	return stale, err
 }
 
 // validatedCondition builds the Validated condition for the WorkloadClass.
@@ -323,7 +369,8 @@ func (r *WorkloadClassReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		For(
 			&workloadsv1alpha1.WorkloadClass{},
-			builder.WithPredicates(predicate.GenerationChangedPredicate{}),
+			// Re-validate placement when the placement plugin controller attaches the infrastructure profile.
+			builder.WithPredicates(predicate.Or(predicate.GenerationChangedPredicate{}, placementPluginAttachedChangedPredicate())),
 		).
 		// Re-validate all WorkloadClasses when a guardrail spec changes, is created, or is deleted.
 		Watches(
@@ -340,6 +387,28 @@ func (r *WorkloadClassReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		).
 		Named("workloadclass").
 		Complete(r)
+}
+
+// placementPluginAttachedChangedPredicate passes WorkloadClass updates that change the status, reason, message, or
+// observed generation of the PlacementPluginAttached condition, which the placement plugin controller sets.
+// Creation, deletion, and generic events pass through.
+func placementPluginAttachedChangedPredicate() predicate.Funcs {
+	return predicate.Funcs{
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			oldWC, okOld := e.ObjectOld.(*workloadsv1alpha1.WorkloadClass)
+			newWC, okNew := e.ObjectNew.(*workloadsv1alpha1.WorkloadClass)
+			if !okOld || !okNew {
+				return false
+			}
+			oldCond := meta.FindStatusCondition(oldWC.Status.Conditions, workloadsv1alpha1.ConditionTypePlacementPluginAttached)
+			newCond := meta.FindStatusCondition(newWC.Status.Conditions, workloadsv1alpha1.ConditionTypePlacementPluginAttached)
+			if oldCond == nil || newCond == nil {
+				return (oldCond == nil) != (newCond == nil)
+			}
+			return oldCond.Status != newCond.Status || oldCond.Reason != newCond.Reason ||
+				oldCond.Message != newCond.Message || oldCond.ObservedGeneration != newCond.ObservedGeneration
+		},
+	}
 }
 
 // allWorkloadClasses maps any object to reconcile requests for every WorkloadClass in the cluster.
