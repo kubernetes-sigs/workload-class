@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -43,6 +44,7 @@ import (
 //
 //   - Spot capacity detection (kube-system/cluster-autoscaler-status, Spot node readiness).
 //   - Tracking the InFallback condition on WorkloadClass status.
+//   - Active reversion: evicting Pods from On-Demand fallback nodes once Spot capacity returns.
 //
 // The central WorkloadClassReconciler stays provider-agnostic (guardrail validation, PlacementPluginAttached
 // bookkeeping, maintenance readiness, PDB management). The GKESpotPlacementPolicyReconciler validates policies
@@ -60,6 +62,7 @@ type GKESpotPlacementReconciler struct {
 // +kubebuilder:rbac:groups=workloads.x-k8s.io,resources=gkespotplacementpolicies,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=configmaps;nodes,verbs=get;list;watch
+// +kubebuilder:rbac:groups="",resources=pods/eviction,verbs=create
 
 // Reconcile runs the GKE Spot placement runtime loop for a single WorkloadClass.
 func (r *GKESpotPlacementReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
@@ -108,8 +111,22 @@ func (r *GKESpotPlacementReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		return ctrl.Result{}, err
 	}
 
-	log.V(1).Info("Reconciled GKE Spot placement", "fallbackPods", len(pods.fallback))
-	return ctrl.Result{}, nil
+	// Spot reversion: when Pods are running on On-Demand fallback, evict them once Spot capacity is back so
+	// they are recreated on Spot. Gate eviction-based reversion on the Validated condition (the disruption policy
+	// passed spec and guardrail validation), so that Active reversion never evicts Pods based on an invalid
+	// disruption policy.
+	if !meta.IsStatusConditionTrue(wc.Status.Conditions, workloadsv1alpha1.ConditionTypeValidated) {
+		log.V(1).Info("Skipping Spot reversion evictions while the WorkloadClass is not Validated")
+		return ctrl.Result{}, nil
+	}
+	requeue, err := r.reconcileSpotReversion(ctx, wc, policy, pods, time.Now().UTC())
+	if err != nil {
+		log.Error(err, "Failed to reconcile Spot reversion")
+		return ctrl.Result{}, err
+	}
+
+	log.V(1).Info("Reconciled GKE Spot placement", "requeueAfter", requeue)
+	return ctrl.Result{RequeueAfter: requeue}, nil
 }
 
 // SetupWithManager sets up the controller with the Manager.
