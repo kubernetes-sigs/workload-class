@@ -619,3 +619,30 @@ func podNames(pods []corev1.Pod) []string {
 	}
 	return names
 }
+
+func TestClassifyWorkloadPods_TerminatingFallbackRequiresAKnownOnDemandNode(t *testing.T) {
+	scheme := newGKESpotScheme()
+	wc := newManagedWC(fallbackCS("100%"))
+	terminating := func(name, nodeName string) *corev1.Pod {
+		pod := spotTargetedPod(name, nodeName)
+		now := metav1.Now()
+		pod.DeletionTimestamp = &now
+		pod.Finalizers = []string{"test/keep"}
+		return pod
+	}
+	c := fake.NewClientBuilder().WithScheme(scheme).
+		WithObjects(spotNodeObj.DeepCopy(), onDemandNodeObj.DeepCopy(), wc,
+			terminating("evicted-1", "ondemand-node-1"),
+			terminating("preempted-1", "spot-node-1"),
+			terminating("orphaned-1", "deleted-node")).
+		Build()
+	r := &GKESpotPlacementReconciler{Client: c, Scheme: scheme}
+
+	pods, err := r.classifyWorkloadPods(context.Background(), wc, nil)
+	if err != nil {
+		t.Fatalf("classifyWorkloadPods() unexpected error: %v", err)
+	}
+	if pods.terminatingFallback != 1 {
+		t.Errorf("terminatingFallback = %d, want 1 (only the Pod on the known On-Demand node)", pods.terminatingFallback)
+	}
+}

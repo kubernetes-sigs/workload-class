@@ -57,6 +57,9 @@ type workloadPods struct {
 	// fallback holds the Spot-targeted Pods scheduled on non-Spot nodes: the Pods that have fallen back to
 	// On-Demand and are candidates for reversion.
 	fallback []corev1.Pod
+	// terminatingFallback is the number of Spot-targeted Pods on known non-Spot, non-reservation nodes that are
+	// terminating (e.g. evicted by Spot reversion). They are not active, but their replacements will target Spot.
+	terminatingFallback int
 }
 
 // desiredFallbackCondition computes the InFallback condition the WorkloadClass should have. It returns nil when the
@@ -315,6 +318,13 @@ func (r *GKESpotPlacementReconciler) classifyWorkloadPods(ctx context.Context, w
 	for i := range pods {
 		pod := &pods[i]
 		if !utils.IsPodActive(pod) {
+			terminating, err := isTerminatingFallbackPod(pod, classifyNode)
+			if err != nil {
+				return result, err
+			}
+			if terminating {
+				result.terminatingFallback++
+			}
 			continue
 		}
 		result.active++
@@ -364,4 +374,20 @@ func podFallbackStartTime(pod *corev1.Pod) time.Time {
 		}
 	}
 	return pod.CreationTimestamp.Time
+}
+
+// isTerminatingFallbackPod reports whether the Pod is a terminating (not yet terminal) Spot-targeted Pod scheduled on
+// a known non-Spot, non-reservation node, classified like the active Pods (see classifyWorkloadPods). A terminating Pod
+// on a node missing from the cache (e.g. a deleted Spot node) is not counted.
+func isTerminatingFallbackPod(pod *corev1.Pod, classifyNode func(name string) (nodeClass, error)) (bool, error) {
+	if pod.DeletionTimestamp.IsZero() ||
+		pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed ||
+		pod.Spec.NodeName == "" || !utils.IsPodTargetedForSpot(pod) {
+		return false, nil
+	}
+	node, err := classifyNode(pod.Spec.NodeName)
+	if err != nil {
+		return false, err
+	}
+	return node.known && !node.spot && !node.reserved, nil
 }
