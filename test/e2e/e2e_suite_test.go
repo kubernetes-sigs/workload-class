@@ -35,6 +35,9 @@ var (
 	managerImage = "example.com/workload-class:v0.0.1"
 	// shouldCleanupCertManager tracks whether cert-manager was installed by this suite.
 	shouldCleanupCertManager = false
+
+	// namespace is the namespace the controller manager is deployed in.
+	namespace = "workload-class-system"
 )
 
 func init() {
