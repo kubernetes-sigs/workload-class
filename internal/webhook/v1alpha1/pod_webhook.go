@@ -29,6 +29,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
 	workloadsv1alpha1 "sigs.k8s.io/workload-class/api/v1alpha1"
 	"sigs.k8s.io/workload-class/internal/utils"
@@ -57,6 +58,7 @@ func SetupPodWebhookWithManager(mgr ctrl.Manager) error {
 		WithDefaulter(&PodPlacementDefaulter{
 			Client:   mgr.GetClient(),
 			Recorder: mgr.GetEventRecorder("pod-placement-webhook"),
+			Counts:   NewPodCountsCache(defaultPodCountsTTL),
 		}).
 		WithDefaulterCustomPath("/mutate-pod-placement").
 		Complete()
@@ -72,6 +74,8 @@ func SetupPodWebhookWithManager(mgr ctrl.Manager) error {
 type PodPlacementDefaulter struct {
 	Client   client.Client
 	Recorder events.EventRecorder
+	// Counts caches the existing Pod counts of each WorkloadClass. If nil, Pods are counted on every admission.
+	Counts *PodCountsCache
 }
 
 // Default implements webhook.CustomDefaulter so a webhook will be registered for the Kind Pod.
@@ -169,7 +173,11 @@ func (d *PodPlacementDefaulter) Default(ctx context.Context, pod *corev1.Pod) er
 		return nil
 	}
 
-	log.Info("Mutated Pod placement", "targetSpot", utils.IsPodTargetedForSpot(pod))
+	targetsSpot := utils.IsPodTargetedForSpot(pod)
+	if d.Counts != nil && !isDryRun(ctx) {
+		d.Counts.record(newPodCountsKey(bestWLC, spotPolicy), targetsSpot)
+	}
+	log.Info("Mutated Pod placement", "targetSpot", targetsSpot)
 	return nil
 }
 
@@ -252,7 +260,7 @@ func (d *PodPlacementDefaulter) mutatePodPlacement(ctx context.Context, pod *cor
 	)
 	getCounts := func() (existingPodCounts, error) {
 		if !countsLoaded {
-			counts, countsErr = d.countWorkloadClassPods(ctx, pod, wlc, spotPolicy)
+			counts, countsErr = d.loadCounts(ctx, pod, wlc, spotPolicy)
 			countsLoaded = true
 		}
 		return counts, countsErr
@@ -297,6 +305,25 @@ func (d *PodPlacementDefaulter) mutatePodPlacement(ctx context.Context, pod *cor
 
 	mutateForSpot(pod, fallbackAction, spotPolicy)
 	return nil
+}
+
+// loadCounts returns the existing Pod counts of the WorkloadClass, from d.Counts when it is set.
+//
+// Cached counts are shared by every Pod admitted for the WorkloadClass, so they are computed without excluding any
+// incoming Pod. A Pod being created is not in the informer cache yet, so this counts the same Pods.
+func (d *PodPlacementDefaulter) loadCounts(ctx context.Context, pod *corev1.Pod, wlc *workloadsv1alpha1.WorkloadClass, spotPolicy *workloadsv1alpha1.GKESpotPlacementPolicy) (existingPodCounts, error) {
+	if d.Counts == nil {
+		return d.countWorkloadClassPods(ctx, pod, wlc, spotPolicy)
+	}
+	return d.Counts.get(ctx, newPodCountsKey(wlc, spotPolicy), func(ctx context.Context) (existingPodCounts, error) {
+		return d.countWorkloadClassPods(ctx, &corev1.Pod{}, wlc, spotPolicy)
+	})
+}
+
+// isDryRun reports whether the admission request in ctx is a dry run, whose Pod is never created.
+func isDryRun(ctx context.Context) bool {
+	req, err := admission.RequestFromContext(ctx)
+	return err == nil && req.DryRun != nil && *req.DryRun
 }
 
 // podName returns the Pod's name, or its generateName prefix if the name is not yet assigned.

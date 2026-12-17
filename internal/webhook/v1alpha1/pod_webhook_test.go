@@ -19,10 +19,12 @@ package v1alpha1
 import (
 	"context"
 	"errors"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
+	admissionv1 "k8s.io/api/admission/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -30,6 +32,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
 	workloadsv1alpha1 "sigs.k8s.io/workload-class/api/v1alpha1"
 	"sigs.k8s.io/workload-class/internal/utils"
@@ -305,6 +308,55 @@ var _ = Describe("Pod Webhook", func() {
 			Expect(newDefaulter(wlc, newSpotPolicy(workloadsv1alpha1.GKESpotPlacementPolicySpec{})).Default(testCtx, pod)).To(Succeed())
 
 			expectOnDemand(pod)
+		})
+
+		It("serves later admissions from cached counts that include the Pods admitted since", func() {
+			wlc := newWorkloadClass(&workloadsv1alpha1.CapacityStrategy{SpotRatio: "50%"}, readyConditions())
+			var podLists int
+			c := fake.NewClientBuilder().WithScheme(newTestScheme()).WithObjects(
+				wlc, newSpotPolicy(workloadsv1alpha1.GKESpotPlacementPolicySpec{}),
+				newExistingPod("batch-0", "spot-node", true), newExistingPod("batch-1", "od-node", false),
+				newNode("spot-node", true), newNode("od-node", false),
+			).WithInterceptorFuncs(interceptor.Funcs{
+				List: func(ctx context.Context, cl client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+					if _, ok := list.(*corev1.PodList); ok {
+						podLists++
+					}
+					return cl.List(ctx, list, opts...)
+				},
+			}).Build()
+			d := &PodPlacementDefaulter{Client: c, Counts: NewPodCountsCache(time.Hour)}
+
+			// 1 Spot of 2 existing -> 1/3 < 50%, so the first Pod goes to Spot.
+			first := newIncomingPod()
+			Expect(d.Default(testCtx, first)).To(Succeed())
+			Expect(utils.IsPodTargetedForSpot(first)).To(BeTrue())
+
+			// The first Pod is not in the client yet, but the cache recorded it: 2 Spot of 3 -> 2/4 is not < 50%.
+			second := newIncomingPod()
+			Expect(d.Default(testCtx, second)).To(Succeed())
+			expectOnDemand(second)
+
+			Expect(podLists).To(Equal(1), "Pods must be listed once and then served from the cache")
+		})
+
+		It("does not count Pods from dry-run admissions", func() {
+			wlc := newWorkloadClass(&workloadsv1alpha1.CapacityStrategy{SpotRatio: "50%"}, readyConditions())
+			d := newDefaulter(wlc, newSpotPolicy(workloadsv1alpha1.GKESpotPlacementPolicySpec{}),
+				newExistingPod("batch-0", "spot-node", true), newExistingPod("batch-1", "od-node", false),
+				newNode("spot-node", true), newNode("od-node", false))
+			d.Counts = NewPodCountsCache(time.Hour)
+			dryRun := true
+			dryRunCtx := admission.NewContextWithRequest(testCtx, admission.Request{
+				AdmissionRequest: admissionv1.AdmissionRequest{DryRun: &dryRun},
+			})
+
+			// 1 Spot of 2 existing -> 1/3 < 50%. Dry runs must not change the counts, so every probe goes to Spot.
+			for range 3 {
+				pod := newIncomingPod()
+				Expect(d.Default(dryRunCtx, pod)).To(Succeed())
+				Expect(utils.IsPodTargetedForSpot(pod)).To(BeTrue())
+			}
 		})
 	})
 
