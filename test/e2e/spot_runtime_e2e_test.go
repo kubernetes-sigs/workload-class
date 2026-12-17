@@ -328,10 +328,7 @@ var _ = Describe("GKE Spot Placement runtime", Ordered, func() {
 		Expect(runtimeNode).NotTo(BeEmpty())
 		_, _ = utils.Run(exec.Command("kubectl", "label", "node", runtimeNode, gkeSpotLabel+"-"))
 
-		By("waiting for the Pod placement webhook to serve requests")
-		Eventually(func(g Gomega) {
-			admitProbePod(g, runtimePod("webhook-ready"))
-		}, 3*time.Minute, 5*time.Second).Should(Succeed())
+		waitForPlacementWebhook(runtimeNS)
 	})
 
 	AfterAll(func() {

@@ -241,6 +241,15 @@ func main() {
 		setupLog.Error(err, "Failed to set up health check")
 		os.Exit(1)
 	}
+	// The Pod placement webhook fails open, so only report ready once the webhook server is serving; otherwise the
+	// API server could send admissions to a replica that is not serving yet, and those Pods would skip placement.
+	// GetWebhookServer registers the webhook server with the manager, so only call it when webhooks are enabled.
+	if os.Getenv("ENABLE_WEBHOOKS") != "false" {
+		if err := mgr.AddReadyzCheck("webhook", mgr.GetWebhookServer().StartedChecker()); err != nil {
+			setupLog.Error(err, "Failed to set up webhook ready check")
+			os.Exit(1)
+		}
+	}
 	if err := mgr.AddReadyzCheck("readyz", healthz.Ping); err != nil {
 		setupLog.Error(err, "Failed to set up ready check")
 		os.Exit(1)

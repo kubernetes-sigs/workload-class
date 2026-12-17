@@ -40,7 +40,7 @@ var podlog = logf.Log.WithName("pod-resource")
 // SetupPodWebhookWithManager registers the webhook for Pod in the manager.
 //
 // It also registers the informers that the webhook reads on every Pod admission, so that they start and sync with the
-// manager rather than lazily on the first admission request, which would add latency under failurePolicy=fail.
+// manager rather than lazily on the first admission request, which would add latency to Pod creation.
 func SetupPodWebhookWithManager(mgr ctrl.Manager) error {
 	for _, obj := range []client.Object{
 		&corev1.Namespace{},
@@ -62,7 +62,7 @@ func SetupPodWebhookWithManager(mgr ctrl.Manager) error {
 		Complete()
 }
 
-// +kubebuilder:webhook:path=/mutate-pod-placement,mutating=true,failurePolicy=fail,sideEffects=None,groups="",resources=pods,verbs=create,versions=v1,name=mpod-v1.kb.io,admissionReviewVersions=v1
+// +kubebuilder:webhook:path=/mutate-pod-placement,mutating=true,failurePolicy=ignore,sideEffects=None,groups="",resources=pods,verbs=create,versions=v1,name=mpod-v1.kb.io,admissionReviewVersions=v1,timeoutSeconds=5
 // +kubebuilder:rbac:groups="",resources=nodes,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=pods;namespaces,verbs=get;list;watch
 // +kubebuilder:rbac:groups="";events.k8s.io,resources=events,verbs=create;patch
@@ -86,8 +86,9 @@ type PodPlacementDefaulter struct {
 //     profile's placement plugin and is not mutated.
 //
 // The webhook fails open: if the WorkloadClass or GKESpotPlacementPolicy cannot be resolved, or the
-// WorkloadClass is not ready, the Pod is admitted unmodified. Because the webhook uses
-// failurePolicy=fail, returning an error here would block Pod creation.
+// WorkloadClass is not ready, the Pod is admitted unmodified. The webhook configuration also uses
+// failurePolicy=ignore with a short timeout, so Pod creation keeps working when the webhook is down or slow;
+// such Pods are admitted without placement and are not steered to Spot.
 func (d *PodPlacementDefaulter) Default(ctx context.Context, pod *corev1.Pod) error {
 	log := podlog.WithValues("pod", podName(pod), "namespace", pod.Namespace)
 

@@ -290,6 +290,24 @@ func admitProbePod(g Gomega, pod *corev1.Pod) *corev1.Pod {
 	return admitted
 }
 
+// waitForPlacementWebhook waits until the Pod placement webhook mutates Pods in ns. The webhook fails open
+// (failurePolicy=Ignore), so a successful admission alone does not show that it is serving. Probe with a
+// WorkloadClass that pins Pods to On-Demand, wait for that mutation, and then remove the WorkloadClass.
+func waitForPlacementWebhook(ns string) {
+	GinkgoHelper()
+	const app = "webhook-ready"
+	By("waiting for the Pod placement webhook to serve requests")
+	wc := newPlacementWorkloadClass(app, &workloadsv1alpha1.CapacityStrategy{Type: workloadsv1alpha1.SpotPlacementTypeOnDemand})
+	wc.Namespace = ns
+	Expect(applyObject(wc)).To(Succeed())
+	expectWorkloadClassReady(app, ns, false)
+	Eventually(func(g Gomega) {
+		expectOnDemandPlacement(g, admitProbePod(g, newPlacementPod(app, inNamespace(ns))))
+	}, 3*time.Minute, 5*time.Second).Should(Succeed())
+	_, err := utils.Run(exec.Command("kubectl", "delete", "workloadclass", app, "-n", ns, "--wait"))
+	Expect(err).NotTo(HaveOccurred())
+}
+
 func expectWorkloadClassReady(name, ns string, withProfile bool) {
 	GinkgoHelper()
 	Eventually(func(g Gomega) {
@@ -436,10 +454,7 @@ var _ = Describe("Pod Placement Webhook", Ordered, func() {
 		nodeName = strings.TrimSpace(out)
 		Expect(nodeName).NotTo(BeEmpty())
 
-		By("waiting for the Pod placement webhook to serve requests")
-		Eventually(func(g Gomega) {
-			admitProbePod(g, newPlacementPod("webhook-ready"))
-		}, 3*time.Minute, 5*time.Second).Should(Succeed())
+		waitForPlacementWebhook(placementNS)
 	})
 
 	AfterAll(func() {
