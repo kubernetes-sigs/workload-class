@@ -41,6 +41,7 @@ import (
 
 	workloadsv1alpha1 "sigs.k8s.io/workload-class/api/v1alpha1"
 	"sigs.k8s.io/workload-class/internal/controller"
+	"sigs.k8s.io/workload-class/internal/utils"
 	webhookv1alpha1 "sigs.k8s.io/workload-class/internal/webhook/v1alpha1"
 	// +kubebuilder:scaffold:imports
 )
@@ -162,7 +163,12 @@ func main() {
 	mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(), ctrl.Options{
 		Scheme: scheme,
 		Cache: cache.Options{
+			// Every replica caches every Pod and Node for the Pod placement webhook, so keep only the fields that
+			// are read; see utils.StripPodForPlacement and utils.StripNodeForPlacement.
+			DefaultTransform: cache.TransformStripManagedFields(),
 			ByObject: map[client.Object]cache.ByObject{
+				&corev1.Pod{}:  {Transform: utils.StripPodForPlacement},
+				&corev1.Node{}: {Transform: utils.StripNodeForPlacement},
 				// Only the cluster autoscaler status ConfigMap is read (for Spot capacity detection), so scope the
 				// ConfigMap informer to it rather than caching every ConfigMap in the cluster.
 				&corev1.ConfigMap{}: {
