@@ -17,6 +17,7 @@ limitations under the License.
 package v1alpha1
 
 import (
+	"encoding/json"
 	"testing"
 	"time"
 
@@ -40,6 +41,22 @@ func TestAddToScheme(t *testing.T) {
 
 	if ReasonSelectorOverlap != "SelectorOverlap" {
 		t.Errorf("unexpected ReasonSelectorOverlap: %s", ReasonSelectorOverlap)
+	}
+
+	if ConditionTypeSelectorSupported != "SelectorSupported" {
+		t.Errorf("unexpected ConditionTypeSelectorSupported: %s", ConditionTypeSelectorSupported)
+	}
+	if ReasonSelectorScoped != "Scoped" || ReasonSelectorClusterWide != "ClusterWide" {
+		t.Errorf("unexpected selector reasons: %s, %s", ReasonSelectorScoped, ReasonSelectorClusterWide)
+	}
+	if ConditionTypeEmergencyOverrideActive != "EmergencyOverrideActive" {
+		t.Errorf("unexpected ConditionTypeEmergencyOverrideActive: %s", ConditionTypeEmergencyOverrideActive)
+	}
+	if ReasonClusterEmergencyOverride != "ClusterEmergencyOverride" ||
+		ReasonWorkloadClassEmergencyOverride != "WorkloadClassEmergencyOverride" ||
+		ReasonNoEmergencyOverride != "NoEmergencyOverride" {
+		t.Errorf("unexpected emergency override reasons: %s, %s, %s",
+			ReasonClusterEmergencyOverride, ReasonWorkloadClassEmergencyOverride, ReasonNoEmergencyOverride)
 	}
 
 	for _, obj := range []runtime.Object{
@@ -141,11 +158,18 @@ func TestWorkloadClassDeepCopy(t *testing.T) {
 }
 
 func TestWorkloadClassGuardrailDeepCopy(t *testing.T) {
+	matched := int32(3)
 	orig := &WorkloadClassGuardrail{
 		ObjectMeta: metav1.ObjectMeta{
 			Name: "default",
 		},
 		Spec: WorkloadClassGuardrailSpec{
+			Selector: &GuardrailSelector{
+				NamespaceSelector: &metav1.LabelSelector{
+					MatchLabels: map[string]string{"tier": "performance"},
+				},
+			},
+			Contact: "perf-platform@example.com",
 			Constraints: Constraints{
 				Disruption: Disruption{
 					DaysOfWeek:                       []string{"Saturday", "Sunday"},
@@ -157,11 +181,12 @@ func TestWorkloadClassGuardrailDeepCopy(t *testing.T) {
 			},
 		},
 		Status: WorkloadClassGuardrailStatus{
+			MatchedWorkloadClasses: &matched,
 			Conditions: []metav1.Condition{
 				{
-					Type:   "Available",
+					Type:   ConditionTypeSelectorSupported,
 					Status: metav1.ConditionTrue,
-					Reason: "Ready",
+					Reason: ReasonSelectorScoped,
 				},
 			},
 		},
@@ -170,6 +195,16 @@ func TestWorkloadClassGuardrailDeepCopy(t *testing.T) {
 	copied := orig.DeepCopy()
 	if copied == nil {
 		t.Fatal("DeepCopy returned nil")
+	}
+
+	copied.Spec.Selector.NamespaceSelector.MatchLabels["tier"] = "standard"
+	if orig.Spec.Selector.NamespaceSelector.MatchLabels["tier"] != "performance" {
+		t.Error("modifying copied Selector.NamespaceSelector.MatchLabels mutated original")
+	}
+
+	*copied.Status.MatchedWorkloadClasses = 99
+	if *orig.Status.MatchedWorkloadClasses != 3 {
+		t.Error("modifying copied MatchedWorkloadClasses mutated original")
 	}
 
 	copied.Spec.Constraints.Disruption.DaysOfWeek[0] = "Friday"
@@ -194,5 +229,56 @@ func TestWorkloadClassGuardrailDeepCopy(t *testing.T) {
 	}
 	if obj := list.DeepCopyObject(); obj == nil {
 		t.Error("WorkloadClassGuardrailList.DeepCopyObject returned nil")
+	}
+}
+
+func TestWorkloadClassGuardrailJSONRoundTrip(t *testing.T) {
+	matched := int32(0)
+	orig := &WorkloadClassGuardrail{
+		ObjectMeta: metav1.ObjectMeta{Name: "perf-tier"},
+		Spec: WorkloadClassGuardrailSpec{
+			Selector: &GuardrailSelector{
+				NamespaceSelector: &metav1.LabelSelector{
+					MatchLabels: map[string]string{"tier": "performance"},
+					MatchExpressions: []metav1.LabelSelectorRequirement{
+						{Key: "env", Operator: metav1.LabelSelectorOpIn, Values: []string{"prod"}},
+					},
+				},
+			},
+			Contact: "perf-platform@example.com",
+			Constraints: Constraints{
+				Disruption: Disruption{
+					DaysOfWeek:                   []string{"Monday", "Tuesday"},
+					MaxAllowedWindows:            1,
+					MaxNonDisruptionDurationDays: 14,
+				},
+			},
+		},
+		Status: WorkloadClassGuardrailStatus{
+			MatchedWorkloadClasses: &matched,
+		},
+	}
+
+	raw, err := json.Marshal(orig)
+	if err != nil {
+		t.Fatalf("json.Marshal failed: %v", err)
+	}
+
+	var decoded WorkloadClassGuardrail
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("json.Unmarshal failed: %v", err)
+	}
+
+	if decoded.Spec.Contact != orig.Spec.Contact {
+		t.Errorf("Contact = %q, want %q", decoded.Spec.Contact, orig.Spec.Contact)
+	}
+	if decoded.Spec.Selector == nil || decoded.Spec.Selector.NamespaceSelector == nil {
+		t.Fatal("decoded Selector.NamespaceSelector is nil")
+	}
+	if got := decoded.Spec.Selector.NamespaceSelector.MatchLabels["tier"]; got != "performance" {
+		t.Errorf("MatchLabels[tier] = %q, want performance", got)
+	}
+	if decoded.Status.MatchedWorkloadClasses == nil || *decoded.Status.MatchedWorkloadClasses != 0 {
+		t.Errorf("MatchedWorkloadClasses = %v, want pointer to 0", decoded.Status.MatchedWorkloadClasses)
 	}
 }

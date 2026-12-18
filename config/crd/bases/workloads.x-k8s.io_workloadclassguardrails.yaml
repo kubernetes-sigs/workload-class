@@ -14,7 +14,19 @@ spec:
     singular: workloadclassguardrail
   scope: Cluster
   versions:
-  - name: v1alpha1
+  - additionalPrinterColumns:
+    - description: Number of WorkloadClasses matched by this guardrail
+      jsonPath: .status.matchedWorkloadClasses
+      name: Matched
+      type: integer
+    - description: Whether an emergency override is active
+      jsonPath: .status.conditions[?(@.type=='EmergencyOverrideActive')].status
+      name: Overridden
+      type: string
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1alpha1
     schema:
       openAPIV3Schema:
         description: WorkloadClassGuardrail is the Schema for the workloadclassguardrails
@@ -83,9 +95,76 @@ spec:
                 required:
                 - disruption
                 type: object
+              contact:
+                description: |-
+                  Contact is an optional team alias, email, or channel surfaced in WorkloadClass
+                  violation messages so workload owners know who to contact without exposing guardrail names.
+                  It must be a team alias or shared channel rather than a personal address.
+                maxLength: 256
+                type: string
+              selector:
+                description: |-
+                  Selector restricts which namespaces this guardrail applies to.
+                  When unset, the guardrail applies cluster-wide.
+                properties:
+                  namespaceSelector:
+                    description: |-
+                      NamespaceSelector selects namespaces by their labels.
+                      An empty label selector ({}) matches all namespaces.
+                    properties:
+                      matchExpressions:
+                        description: matchExpressions is a list of label selector
+                          requirements. The requirements are ANDed.
+                        items:
+                          description: |-
+                            A label selector requirement is a selector that contains values, a key, and an operator that
+                            relates the key and values.
+                          properties:
+                            key:
+                              description: key is the label key that the selector
+                                applies to.
+                              type: string
+                            operator:
+                              description: |-
+                                operator represents a key's relationship to a set of values.
+                                Valid operators are In, NotIn, Exists and DoesNotExist.
+                              type: string
+                            values:
+                              description: |-
+                                values is an array of string values. If the operator is In or NotIn,
+                                the values array must be non-empty. If the operator is Exists or DoesNotExist,
+                                the values array must be empty. This array is replaced during a strategic
+                                merge patch.
+                              items:
+                                type: string
+                              type: array
+                              x-kubernetes-list-type: atomic
+                          required:
+                          - key
+                          - operator
+                          type: object
+                        type: array
+                        x-kubernetes-list-type: atomic
+                      matchLabels:
+                        additionalProperties:
+                          type: string
+                        description: |-
+                          matchLabels is a map of {key,value} pairs. A single {key,value} in the matchLabels
+                          map is equivalent to an element of matchExpressions, whose key field is "key", the
+                          operator is "In", and the values array contains only "value". The requirements are ANDed.
+                        type: object
+                    type: object
+                    x-kubernetes-map-type: atomic
+                type: object
             required:
             - constraints
             type: object
+            x-kubernetes-validations:
+            - message: emergencyOverride is not supported on scoped guardrails. Use
+                a cluster-wide guardrail, or set emergencyOverride on the affected
+                WorkloadClasses.
+              rule: '!has(self.selector) || !has(self.constraints.disruption.emergencyOverride)
+                || !self.constraints.disruption.emergencyOverride'
           status:
             description: status defines the observed state of WorkloadClassGuardrail
             properties:
@@ -98,6 +177,8 @@ spec:
                   - "Available": the resource is fully functional
                   - "Progressing": the resource is being created or updated
                   - "Degraded": the resource failed to reach or maintain its desired state
+                  - "SelectorSupported": the controller understands spec.selector (Reason: Scoped or ClusterWide)
+                  - "EmergencyOverrideActive": a cluster-wide emergencyOverride is bypassing constraints
 
                   The status of each condition is one of True, False, or Unknown.
                 items:
@@ -158,6 +239,12 @@ spec:
                 x-kubernetes-list-map-keys:
                 - type
                 x-kubernetes-list-type: map
+              matchedWorkloadClasses:
+                description: MatchedWorkloadClasses is the number of WorkloadClasses
+                  currently matched by this guardrail.
+                format: int32
+                minimum: 0
+                type: integer
             type: object
         required:
         - spec
