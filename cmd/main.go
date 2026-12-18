@@ -25,10 +25,14 @@ import (
 	// to ensure that exec-entrypoint and run can make use of them.
 	_ "k8s.io/client-go/plugin/pkg/client/auth"
 
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 	"sigs.k8s.io/controller-runtime/pkg/metrics/filters"
@@ -37,6 +41,7 @@ import (
 
 	workloadsv1alpha1 "sigs.k8s.io/workload-class/api/v1alpha1"
 	"sigs.k8s.io/workload-class/internal/controller"
+	"sigs.k8s.io/workload-class/internal/utils"
 	webhookv1alpha1 "sigs.k8s.io/workload-class/internal/webhook/v1alpha1"
 	// +kubebuilder:scaffold:imports
 )
@@ -156,7 +161,22 @@ func main() {
 	}
 
 	mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(), ctrl.Options{
-		Scheme:                 scheme,
+		Scheme: scheme,
+		Cache: cache.Options{
+			// Every replica caches every Pod and Node for the Pod placement webhook, so keep only the fields that
+			// are read; see utils.StripPodForPlacement and utils.StripNodeForPlacement.
+			DefaultTransform: cache.TransformStripManagedFields(),
+			ByObject: map[client.Object]cache.ByObject{
+				&corev1.Pod{}:  {Transform: utils.StripPodForPlacement},
+				&corev1.Node{}: {Transform: utils.StripNodeForPlacement},
+				// Only the cluster autoscaler status ConfigMap is read (for Spot capacity detection), so scope the
+				// ConfigMap informer to it rather than caching every ConfigMap in the cluster.
+				&corev1.ConfigMap{}: {
+					Namespaces: map[string]cache.Config{controller.ClusterAutoscalerStatusNamespace: {}},
+					Field:      fields.OneTermEqualSelector("metadata.name", controller.ClusterAutoscalerStatusName),
+				},
+			},
+		},
 		Metrics:                metricsServerOptions,
 		WebhookServer:          webhookServer,
 		HealthProbeBindAddress: probeAddr,
@@ -192,12 +212,33 @@ func main() {
 			setupLog.Error(err, "Failed to create webhook", "webhook", "WorkloadClassGuardrail")
 			os.Exit(1)
 		}
+		if err := webhookv1alpha1.SetupPodWebhookWithManager(mgr); err != nil {
+			setupLog.Error(err, "Failed to create webhook", "webhook", "Pod")
+			os.Exit(1)
+		}
 	}
 	if err := (&controller.WorkloadClassReconciler{
-		Client: mgr.GetClient(),
-		Scheme: mgr.GetScheme(),
+		Client:    mgr.GetClient(),
+		APIReader: mgr.GetAPIReader(),
+		Scheme:    mgr.GetScheme(),
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "workloadclass")
+		os.Exit(1)
+	}
+	if err := (&controller.GKESpotPlacementPolicyReconciler{
+		Client:    mgr.GetClient(),
+		APIReader: mgr.GetAPIReader(),
+		Scheme:    mgr.GetScheme(),
+	}).SetupWithManager(mgr); err != nil {
+		setupLog.Error(err, "Failed to create controller", "controller", "gkespotplacementpolicy")
+		os.Exit(1)
+	}
+	if err := (&controller.GKESpotPlacementReconciler{
+		Client:    mgr.GetClient(),
+		APIReader: mgr.GetAPIReader(),
+		Scheme:    mgr.GetScheme(),
+	}).SetupWithManager(mgr); err != nil {
+		setupLog.Error(err, "Failed to create controller", "controller", "gkespotplacement")
 		os.Exit(1)
 	}
 	// +kubebuilder:scaffold:builder
@@ -205,6 +246,15 @@ func main() {
 	if err := mgr.AddHealthzCheck("healthz", healthz.Ping); err != nil {
 		setupLog.Error(err, "Failed to set up health check")
 		os.Exit(1)
+	}
+	// The Pod placement webhook fails open, so only report ready once the webhook server is serving; otherwise the
+	// API server could send admissions to a replica that is not serving yet, and those Pods would skip placement.
+	// GetWebhookServer registers the webhook server with the manager, so only call it when webhooks are enabled.
+	if os.Getenv("ENABLE_WEBHOOKS") != "false" {
+		if err := mgr.AddReadyzCheck("webhook", mgr.GetWebhookServer().StartedChecker()); err != nil {
+			setupLog.Error(err, "Failed to set up webhook ready check")
+			os.Exit(1)
+		}
 	}
 	if err := mgr.AddReadyzCheck("readyz", healthz.Ping); err != nil {
 		setupLog.Error(err, "Failed to set up ready check")
