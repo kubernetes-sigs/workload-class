@@ -164,6 +164,17 @@ const (
 	// ReasonNoSelectorOverlap indicates that the WorkloadClass PodSelector does not overlap with any other WorkloadClass
 	// in the same namespace.
 	ReasonNoSelectorOverlap = "NoSelectorOverlap"
+
+	// ConditionTypeEmergencyOverrideActive indicates whether an emergencyOverride is currently bypassing
+	// disruption constraints on a WorkloadClass or WorkloadClassGuardrail.
+	ConditionTypeEmergencyOverrideActive = "EmergencyOverrideActive"
+
+	// ReasonClusterEmergencyOverride indicates that a cluster-wide WorkloadClassGuardrail emergencyOverride is active.
+	ReasonClusterEmergencyOverride = "ClusterEmergencyOverride"
+	// ReasonWorkloadClassEmergencyOverride indicates that the WorkloadClass's own emergencyOverride is active.
+	ReasonWorkloadClassEmergencyOverride = "WorkloadClassEmergencyOverride"
+	// ReasonNoEmergencyOverride indicates that no emergencyOverride is currently active.
+	ReasonNoEmergencyOverride = "NoEmergencyOverride"
 )
 
 // WorkloadClassStatus defines the observed state of WorkloadClass.

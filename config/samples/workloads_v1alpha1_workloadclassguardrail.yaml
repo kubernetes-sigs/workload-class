@@ -3,6 +3,19 @@ kind: WorkloadClassGuardrail
 metadata:
   name: default
 spec:
+  # Optional: omit `selector` to apply cluster-wide (default).
+  # Set `selector.namespaceSelector` to tighten constraints for a specific tier of namespaces.
+  # Scoped guardrails can only tighten cluster-wide limits and cannot set `emergencyOverride: true`.
+  #
+  # selector:
+  #   namespaceSelector:
+  #     matchLabels:
+  #       workloads.x-k8s.io/tier: performance
+  #
+  # Optional: team alias or shared channel surfaced in WorkloadClass violation messages
+  # so workload owners know who to contact without exposing guardrail names.
+  #
+  # contact: perf-platform@example.com
   constraints:
     disruption:
       daysOfWeek:

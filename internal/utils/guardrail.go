@@ -18,11 +18,188 @@ package utils
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/util/sets"
+
 	workloadsv1alpha1 "sigs.k8s.io/workload-class/api/v1alpha1"
 )
+
+const (
+	// FallbackContactMessage is appended to violation messages when no matching guardrail sets spec.contact.
+	FallbackContactMessage = "Contact your cluster administrator."
+
+	// DisjointDaysOfWeekMessage is reported when matching guardrails restrict daysOfWeek to disjoint sets.
+	DisjointDaysOfWeekMessage = "cluster guardrails restrict `daysOfWeek` to disjoint sets, so no disruption window can comply"
+)
+
+// MergedGuardrail holds the strictest effective disruption constraints merged across a set of
+// matching WorkloadClassGuardrails, along with deduplicated contact strings in deterministic order.
+type MergedGuardrail struct {
+	// Disruption contains the merged strictest disruption constraints.
+	Disruption workloadsv1alpha1.Disruption
+	// DisjointDaysOfWeek is true when two or more guardrails restrict daysOfWeek to disjoint sets,
+	// leaving no allowed day.
+	DisjointDaysOfWeek bool
+	// Contacts contains the sorted, deduplicated non-empty spec.contact values from the merged guardrails.
+	Contacts []string
+	// GuardrailCount is the number of guardrails merged into this result.
+	GuardrailCount int
+}
+
+// FilterMatchingGuardrails returns only the guardrails that apply to the given namespace
+// (all cluster-wide guardrails plus scoped guardrails whose namespaceSelector matches ns).
+// It returns an error if any guardrail has an invalid namespaceSelector.
+func FilterMatchingGuardrails(
+	guardrails []workloadsv1alpha1.WorkloadClassGuardrail,
+	ns *corev1.Namespace,
+) ([]workloadsv1alpha1.WorkloadClassGuardrail, error) {
+	var matched []workloadsv1alpha1.WorkloadClassGuardrail
+	for i := range guardrails {
+		ok, err := GuardrailMatchesNamespace(&guardrails[i], ns)
+		if err != nil {
+			return nil, fmt.Errorf("evaluating guardrail selector: %w", err)
+		}
+		if ok {
+			matched = append(matched, guardrails[i])
+		}
+	}
+	return matched, nil
+}
+
+// MergeGuardrails combines the given guardrails using strictest-wins semantics:
+//   - DaysOfWeek: intersection of all restricting (non-empty) guardrail day lists.
+//   - MaxAllowedWindows: minimum positive limit.
+//   - MaxNonDisruptionDurationDays: minimum positive limit.
+//   - EnforcedDisruptionTimeoutSeconds: minimum positive limit.
+//   - EmergencyOverride: true if any merged guardrail sets emergencyOverride.
+//   - Contacts: deduplicated, sorted non-empty spec.contact values.
+func MergeGuardrails(guardrails []workloadsv1alpha1.WorkloadClassGuardrail) MergedGuardrail {
+	if len(guardrails) == 0 {
+		return MergedGuardrail{}
+	}
+
+	var (
+		effectiveDays     = AllWeekdays()
+		daysRestricted    bool
+		minWindows        int32
+		minDuration       int32
+		minTimeout        int32
+		emergencyOverride bool
+		contactSet        = sets.New[string]()
+	)
+
+	for i := range guardrails {
+		d := guardrails[i].Spec.Constraints.Disruption
+		if len(d.DaysOfWeek) > 0 {
+			daysRestricted = true
+			allowed := sets.New(d.DaysOfWeek...)
+			effectiveDays = slices.DeleteFunc(effectiveDays, func(day string) bool {
+				return !allowed.Has(day)
+			})
+		}
+		if d.MaxAllowedWindows > 0 && (minWindows == 0 || d.MaxAllowedWindows < minWindows) {
+			minWindows = d.MaxAllowedWindows
+		}
+		if d.MaxNonDisruptionDurationDays > 0 && (minDuration == 0 || d.MaxNonDisruptionDurationDays < minDuration) {
+			minDuration = d.MaxNonDisruptionDurationDays
+		}
+		if d.EnforcedDisruptionTimeoutSeconds > 0 && (minTimeout == 0 || d.EnforcedDisruptionTimeoutSeconds < minTimeout) {
+			minTimeout = d.EnforcedDisruptionTimeoutSeconds
+		}
+		if d.EmergencyOverride && !IsScopedGuardrail(&guardrails[i]) {
+			emergencyOverride = true
+		}
+		if c := strings.TrimSpace(guardrails[i].Spec.Contact); c != "" {
+			contactSet.Insert(c)
+		}
+	}
+
+	if !daysRestricted {
+		effectiveDays = nil
+	}
+	disjoint := daysRestricted && len(effectiveDays) == 0
+
+	var contacts []string
+	if contactSet.Len() > 0 {
+		contacts = sets.List(contactSet)
+	}
+
+	return MergedGuardrail{
+		Disruption: workloadsv1alpha1.Disruption{
+			DaysOfWeek:                       effectiveDays,
+			MaxAllowedWindows:                minWindows,
+			MaxNonDisruptionDurationDays:     minDuration,
+			EnforcedDisruptionTimeoutSeconds: minTimeout,
+			EmergencyOverride:                emergencyOverride,
+		},
+		DisjointDaysOfWeek: disjoint,
+		Contacts:           contacts,
+		GuardrailCount:     len(guardrails),
+	}
+}
+
+// MergeGuardrailsForNamespace filters guardrails to those matching ns and merges them
+// with strictest-wins semantics.
+func MergeGuardrailsForNamespace(
+	guardrails []workloadsv1alpha1.WorkloadClassGuardrail,
+	ns *corev1.Namespace,
+) (MergedGuardrail, error) {
+	matched, err := FilterMatchingGuardrails(guardrails, ns)
+	if err != nil {
+		return MergedGuardrail{}, err
+	}
+	return MergeGuardrails(matched), nil
+}
+
+// EffectiveGuardrailViolations validates wlc against a merged set of guardrails.
+// Guardrail names are never included in the returned violation descriptions.
+func EffectiveGuardrailViolations(wlc *workloadsv1alpha1.WorkloadClass, merged MergedGuardrail) []string {
+	if merged.GuardrailCount == 0 {
+		return nil
+	}
+
+	var violations []string
+	if merged.DisjointDaysOfWeek {
+		violations = append(violations, DisjointDaysOfWeekMessage)
+	}
+
+	effective := workloadsv1alpha1.WorkloadClassGuardrail{
+		Spec: workloadsv1alpha1.WorkloadClassGuardrailSpec{
+			Constraints: workloadsv1alpha1.Constraints{
+				Disruption: merged.Disruption,
+			},
+		},
+	}
+	violations = append(violations, GuardrailViolations(wlc, &effective)...)
+	return violations
+}
+
+// FormatViolationMessage formats guardrail violations into a single tenant-facing message.
+// When contacts contains one or more non-empty values, they are trimmed, deduplicated, sorted,
+// and appended as "; contact: <contacts>". Otherwise, FallbackContactMessage is appended.
+// Guardrail names are never included.
+func FormatViolationMessage(violations []string, contacts []string) string {
+	if len(violations) == 0 {
+		return ""
+	}
+
+	contactSet := sets.New[string]()
+	for _, c := range contacts {
+		if trimmed := strings.TrimSpace(c); trimmed != "" {
+			contactSet.Insert(trimmed)
+		}
+	}
+
+	base := strings.Join(violations, "; ")
+	if contactSet.Len() > 0 {
+		return base + "; contact: " + strings.Join(sets.List(contactSet), ", ")
+	}
+	return base + "; " + FallbackContactMessage
+}
 
 // AllWeekdays returns every day of the week, as formatted by time.Weekday.String() (e.g. "Monday").
 func AllWeekdays() []string {

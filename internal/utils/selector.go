@@ -19,9 +19,60 @@ package utils
 import (
 	"fmt"
 
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/util/sets"
+
+	workloadsv1alpha1 "sigs.k8s.io/workload-class/api/v1alpha1"
 )
+
+// IsScopedGuardrail reports whether the guardrail defines a spec.selector (including an empty selector {}).
+func IsScopedGuardrail(g *workloadsv1alpha1.WorkloadClassGuardrail) bool {
+	return g != nil && g.Spec.Selector != nil
+}
+
+// GuardrailMatchesNamespace reports whether the WorkloadClassGuardrail applies to the given Namespace.
+//
+// A guardrail with a nil spec.selector applies cluster-wide and matches every namespace (including nil).
+// For a scoped guardrail (spec.selector != nil), ns must be non-nil; passing nil returns an error so
+// callers cannot silently drop a scoped guardrail. If spec.selector.namespaceSelector is nil, the
+// guardrail matches no namespaces (false, nil). Otherwise, namespaceSelector is evaluated against
+// ns.Labels using standard Kubernetes label selector semantics (an empty {} matches every namespace).
+// An explicit error is returned if guardrail is nil or its namespaceSelector is invalid.
+func GuardrailMatchesNamespace(g *workloadsv1alpha1.WorkloadClassGuardrail, ns *corev1.Namespace) (bool, error) {
+	if g == nil {
+		return false, fmt.Errorf("guardrail must not be nil")
+	}
+	if !IsScopedGuardrail(g) {
+		return true, nil
+	}
+	if ns == nil {
+		return false, fmt.Errorf("namespace must not be nil for scoped guardrail")
+	}
+	return GuardrailMatchesLabels(g, ns.Labels)
+}
+
+// GuardrailMatchesLabels reports whether the WorkloadClassGuardrail applies to a namespace with the given labels.
+//
+// A guardrail with a nil spec.selector applies cluster-wide and returns (true, nil).
+// A scoped guardrail with a nil namespaceSelector matches no namespaces (false, nil).
+func GuardrailMatchesLabels(g *workloadsv1alpha1.WorkloadClassGuardrail, nsLabels map[string]string) (bool, error) {
+	if g == nil {
+		return false, fmt.Errorf("guardrail must not be nil")
+	}
+	if g.Spec.Selector == nil {
+		return true, nil
+	}
+	if g.Spec.Selector.NamespaceSelector == nil {
+		return false, nil
+	}
+	sel, err := metav1.LabelSelectorAsSelector(g.Spec.Selector.NamespaceSelector)
+	if err != nil {
+		return false, fmt.Errorf("invalid guardrail namespaceSelector: %w", err)
+	}
+	return sel.Matches(labels.Set(nsLabels)), nil
+}
 
 // SelectorsOverlap reports whether there exists a set of labels that is matched by both label selectors,
 // i.e. whether a Pod could be selected by both. It does not inspect existing Pods.

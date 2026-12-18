@@ -1,0 +1,46 @@
+# Opt-in sample ValidatingAdmissionPolicy for locking tier namespace labels.
+#
+# Prevents non-administrator users from setting, modifying, or removing the tier
+# namespace label used by scoped WorkloadClassGuardrails.
+#
+# Customize `tierLabelKey` and `isPlatformAdmin` (the allowed RBAC groups) to match
+# your cluster's tier label convention and platform-admin group names before applying:
+#
+#   kubectl apply --validate=strict -f config/samples/tier_label_validating_admission_policy.yaml
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: lock-workloadclass-tier-namespace-label
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["namespaces"]
+  variables:
+    - name: tierLabelKey
+      # Replace with the namespace label key matched by your scoped WorkloadClassGuardrails.
+      expression: "'workloads.x-k8s.io/tier'"
+    - name: isPlatformAdmin
+      # Replace with the group(s) authorized to manage namespace tier labels in your cluster.
+      expression: "'platform-admins' in request.userInfo.groups || 'system:masters' in request.userInfo.groups"
+    - name: oldHasLabel
+      expression: "oldObject != null && has(oldObject.metadata.labels) && variables.tierLabelKey in oldObject.metadata.labels"
+    - name: newHasLabel
+      expression: "has(object.metadata.labels) && variables.tierLabelKey in object.metadata.labels"
+    - name: labelChanged
+      expression: "(variables.oldHasLabel != variables.newHasLabel) || (variables.oldHasLabel && variables.newHasLabel && oldObject.metadata.labels[variables.tierLabelKey] != object.metadata.labels[variables.tierLabelKey])"
+  validations:
+    - expression: "variables.isPlatformAdmin || !variables.labelChanged"
+      messageExpression: "'Only platform administrators may set, modify, or remove the ' + variables.tierLabelKey + ' namespace label.'"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: lock-workloadclass-tier-namespace-label-binding
+spec:
+  policyName: lock-workloadclass-tier-namespace-label
+  validationActions:
+    - Deny

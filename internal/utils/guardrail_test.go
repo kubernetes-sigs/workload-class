@@ -17,10 +17,14 @@ limitations under the License.
 package utils
 
 import (
+	"math/rand/v2"
 	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	workloadsv1alpha1 "sigs.k8s.io/workload-class/api/v1alpha1"
 )
@@ -327,4 +331,592 @@ func TestGuardrailViolations(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestFilterMatchingGuardrails(t *testing.T) {
+	perfNS := &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{Name: "perf-ns", Labels: map[string]string{"tier": "performance"}},
+	}
+	stdNS := &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{Name: "std-ns", Labels: map[string]string{"tier": "standard"}},
+	}
+
+	clusterWide := workloadsv1alpha1.WorkloadClassGuardrail{
+		ObjectMeta: metav1.ObjectMeta{Name: "cluster-baseline"},
+	}
+	perfScoped := workloadsv1alpha1.WorkloadClassGuardrail{
+		ObjectMeta: metav1.ObjectMeta{Name: "perf-tier"},
+		Spec: workloadsv1alpha1.WorkloadClassGuardrailSpec{
+			Selector: &workloadsv1alpha1.GuardrailSelector{
+				NamespaceSelector: &metav1.LabelSelector{
+					MatchLabels: map[string]string{"tier": "performance"},
+				},
+			},
+		},
+	}
+	batchScoped := workloadsv1alpha1.WorkloadClassGuardrail{
+		ObjectMeta: metav1.ObjectMeta{Name: "batch-tier"},
+		Spec: workloadsv1alpha1.WorkloadClassGuardrailSpec{
+			Selector: &workloadsv1alpha1.GuardrailSelector{
+				NamespaceSelector: &metav1.LabelSelector{
+					MatchLabels: map[string]string{"tier": "batch"},
+				},
+			},
+		},
+	}
+	invalidScoped := workloadsv1alpha1.WorkloadClassGuardrail{
+		ObjectMeta: metav1.ObjectMeta{Name: "invalid-tier"},
+		Spec: workloadsv1alpha1.WorkloadClassGuardrailSpec{
+			Selector: &workloadsv1alpha1.GuardrailSelector{
+				NamespaceSelector: &metav1.LabelSelector{
+					MatchExpressions: []metav1.LabelSelectorRequirement{
+						{Key: "tier", Operator: metav1.LabelSelectorOpIn},
+					},
+				},
+			},
+		},
+	}
+
+	all := []workloadsv1alpha1.WorkloadClassGuardrail{clusterWide, perfScoped, batchScoped}
+
+	t.Run("performance namespace gets cluster-wide and perf guardrail", func(t *testing.T) {
+		got, err := FilterMatchingGuardrails(all, perfNS)
+		if err != nil {
+			t.Fatalf("FilterMatchingGuardrails() unexpected error: %v", err)
+		}
+		if len(got) != 2 || got[0].Name != "cluster-baseline" || got[1].Name != "perf-tier" {
+			t.Fatalf("FilterMatchingGuardrails() = %v, want [cluster-baseline, perf-tier]", got)
+		}
+	})
+
+	t.Run("standard namespace gets only cluster-wide guardrail", func(t *testing.T) {
+		got, err := FilterMatchingGuardrails(all, stdNS)
+		if err != nil {
+			t.Fatalf("FilterMatchingGuardrails() unexpected error: %v", err)
+		}
+		if len(got) != 1 || got[0].Name != "cluster-baseline" {
+			t.Fatalf("FilterMatchingGuardrails() = %v, want [cluster-baseline]", got)
+		}
+	})
+
+	t.Run("invalid selector returns error", func(t *testing.T) {
+		if _, err := FilterMatchingGuardrails([]workloadsv1alpha1.WorkloadClassGuardrail{clusterWide, invalidScoped}, perfNS); err == nil {
+			t.Fatal("FilterMatchingGuardrails() expected error for invalid selector, got nil")
+		}
+	})
+}
+
+func TestMergeGuardrails(t *testing.T) {
+	t.Run("empty list", func(t *testing.T) {
+		got := MergeGuardrails(nil)
+		if got.GuardrailCount != 0 || got.DisjointDaysOfWeek || len(got.Contacts) != 0 || len(got.Disruption.DaysOfWeek) != 0 {
+			t.Errorf("MergeGuardrails(nil) = %+v, want zero value", got)
+		}
+	})
+
+	t.Run("strictest wins across multiple guardrails with deduplicated sorted contacts", func(t *testing.T) {
+		guardrails := []workloadsv1alpha1.WorkloadClassGuardrail{
+			{
+				ObjectMeta: metav1.ObjectMeta{Name: "g-cluster"},
+				Spec: workloadsv1alpha1.WorkloadClassGuardrailSpec{
+					Contact: " z-platform@example.com ",
+					Constraints: workloadsv1alpha1.Constraints{
+						Disruption: workloadsv1alpha1.Disruption{
+							DaysOfWeek:                       []string{"Monday", "Tuesday", "Wednesday", "Thursday", "Friday"},
+							MaxAllowedWindows:                4,
+							MaxNonDisruptionDurationDays:     30,
+							EnforcedDisruptionTimeoutSeconds: 1800,
+						},
+					},
+				},
+			},
+			{
+				ObjectMeta: metav1.ObjectMeta{Name: "g-perf"},
+				Spec: workloadsv1alpha1.WorkloadClassGuardrailSpec{
+					Contact: "a-perf@example.com",
+					Constraints: workloadsv1alpha1.Constraints{
+						Disruption: workloadsv1alpha1.Disruption{
+							DaysOfWeek:                       []string{"Monday", "Tuesday", "Wednesday", "Thursday"},
+							MaxAllowedWindows:                2,
+							MaxNonDisruptionDurationDays:     14,
+							EnforcedDisruptionTimeoutSeconds: 600,
+						},
+					},
+				},
+			},
+			{
+				ObjectMeta: metav1.ObjectMeta{Name: "g-dup-contact"},
+				Spec: workloadsv1alpha1.WorkloadClassGuardrailSpec{
+					Contact: "a-perf@example.com",
+					Constraints: workloadsv1alpha1.Constraints{
+						Disruption: workloadsv1alpha1.Disruption{
+							MaxAllowedWindows:            3,
+							MaxNonDisruptionDurationDays: 21,
+						},
+					},
+				},
+			},
+			{
+				ObjectMeta: metav1.ObjectMeta{Name: "g-unset-limits"},
+				Spec: workloadsv1alpha1.WorkloadClassGuardrailSpec{
+					Constraints: workloadsv1alpha1.Constraints{
+						Disruption: workloadsv1alpha1.Disruption{},
+					},
+				},
+			},
+		}
+
+		got := MergeGuardrails(guardrails)
+		wantDays := []string{"Monday", "Tuesday", "Wednesday", "Thursday"}
+		if !slices.Equal(got.Disruption.DaysOfWeek, wantDays) {
+			t.Errorf("DaysOfWeek = %v, want %v", got.Disruption.DaysOfWeek, wantDays)
+		}
+		if got.DisjointDaysOfWeek {
+			t.Errorf("DisjointDaysOfWeek = true, want false")
+		}
+		if got.Disruption.MaxAllowedWindows != 2 {
+			t.Errorf("MaxAllowedWindows = %d, want 2", got.Disruption.MaxAllowedWindows)
+		}
+		if got.Disruption.MaxNonDisruptionDurationDays != 14 {
+			t.Errorf("MaxNonDisruptionDurationDays = %d, want 14", got.Disruption.MaxNonDisruptionDurationDays)
+		}
+		if got.Disruption.EnforcedDisruptionTimeoutSeconds != 600 {
+			t.Errorf("EnforcedDisruptionTimeoutSeconds = %d, want 600", got.Disruption.EnforcedDisruptionTimeoutSeconds)
+		}
+		wantContacts := []string{"a-perf@example.com", "z-platform@example.com"}
+		if !slices.Equal(got.Contacts, wantContacts) {
+			t.Errorf("Contacts = %v, want %v", got.Contacts, wantContacts)
+		}
+		if got.GuardrailCount != 4 {
+			t.Errorf("GuardrailCount = %d, want 4", got.GuardrailCount)
+		}
+	})
+
+	t.Run("disjoint daysOfWeek sets DisjointDaysOfWeek", func(t *testing.T) {
+		guardrails := []workloadsv1alpha1.WorkloadClassGuardrail{
+			{
+				ObjectMeta: metav1.ObjectMeta{Name: "g-weekend"},
+				Spec: workloadsv1alpha1.WorkloadClassGuardrailSpec{
+					Constraints: workloadsv1alpha1.Constraints{
+						Disruption: workloadsv1alpha1.Disruption{
+							DaysOfWeek:                   []string{"Saturday", "Sunday"},
+							MaxNonDisruptionDurationDays: 30,
+						},
+					},
+				},
+			},
+			{
+				ObjectMeta: metav1.ObjectMeta{Name: "g-weekday"},
+				Spec: workloadsv1alpha1.WorkloadClassGuardrailSpec{
+					Constraints: workloadsv1alpha1.Constraints{
+						Disruption: workloadsv1alpha1.Disruption{
+							DaysOfWeek:                   []string{"Monday", "Tuesday"},
+							MaxNonDisruptionDurationDays: 14,
+						},
+					},
+				},
+			},
+		}
+
+		got := MergeGuardrails(guardrails)
+		if !got.DisjointDaysOfWeek {
+			t.Errorf("DisjointDaysOfWeek = false, want true")
+		}
+		if len(got.Disruption.DaysOfWeek) != 0 {
+			t.Errorf("DaysOfWeek = %v, want empty", got.Disruption.DaysOfWeek)
+		}
+	})
+
+	t.Run("cluster-wide emergencyOverride is honored", func(t *testing.T) {
+		guardrails := []workloadsv1alpha1.WorkloadClassGuardrail{
+			{
+				ObjectMeta: metav1.ObjectMeta{Name: "g-cluster-override"},
+				Spec: workloadsv1alpha1.WorkloadClassGuardrailSpec{
+					Constraints: workloadsv1alpha1.Constraints{
+						Disruption: workloadsv1alpha1.Disruption{
+							MaxNonDisruptionDurationDays: 30,
+							EmergencyOverride:            true,
+						},
+					},
+				},
+			},
+		}
+
+		got := MergeGuardrails(guardrails)
+		if !got.Disruption.EmergencyOverride {
+			t.Errorf("EmergencyOverride = false, want true for cluster-wide guardrail")
+		}
+	})
+
+	t.Run("scoped emergencyOverride is ignored as defense in depth", func(t *testing.T) {
+		guardrails := []workloadsv1alpha1.WorkloadClassGuardrail{
+			{
+				ObjectMeta: metav1.ObjectMeta{Name: "g-cluster"},
+				Spec: workloadsv1alpha1.WorkloadClassGuardrailSpec{
+					Constraints: workloadsv1alpha1.Constraints{
+						Disruption: workloadsv1alpha1.Disruption{
+							MaxNonDisruptionDurationDays: 30,
+						},
+					},
+				},
+			},
+			{
+				ObjectMeta: metav1.ObjectMeta{Name: "g-scoped-override"},
+				Spec: workloadsv1alpha1.WorkloadClassGuardrailSpec{
+					Selector: &workloadsv1alpha1.GuardrailSelector{
+						NamespaceSelector: &metav1.LabelSelector{
+							MatchLabels: map[string]string{"tier": "performance"},
+						},
+					},
+					Constraints: workloadsv1alpha1.Constraints{
+						Disruption: workloadsv1alpha1.Disruption{
+							MaxNonDisruptionDurationDays: 14,
+							EmergencyOverride:            true,
+						},
+					},
+				},
+			},
+		}
+
+		got := MergeGuardrails(guardrails)
+		if got.Disruption.EmergencyOverride {
+			t.Errorf("EmergencyOverride = true, want false when only a scoped guardrail sets emergencyOverride")
+		}
+		if got.Disruption.MaxNonDisruptionDurationDays != 14 {
+			t.Errorf("MaxNonDisruptionDurationDays = %d, want 14", got.Disruption.MaxNonDisruptionDurationDays)
+		}
+	})
+}
+
+// TestMergeGuardrailsForNamespace_MonotonicTightening verifies across 200 deterministically
+// generated guardrail sets that:
+//  1. Merging cluster-wide + scoped guardrails for any namespace is always at least as strict
+//     as merging cluster-wide guardrails alone.
+//  2. Adding arbitrary out-of-scope guardrails produces zero change to the merged result.
+func TestMergeGuardrailsForNamespace_MonotonicTightening(t *testing.T) {
+	rng := rand.New(rand.NewPCG(42, 1337))
+	weekdays := AllWeekdays()
+
+	randomDisruption := func() workloadsv1alpha1.Disruption {
+		var days []string
+		if rng.IntN(4) != 0 { // 75% chance to restrict days
+			for _, d := range weekdays {
+				if rng.IntN(2) == 0 {
+					days = append(days, d)
+				}
+			}
+		}
+		var maxWin int32
+		if rng.IntN(3) != 0 {
+			maxWin = int32(rng.IntN(6) + 1)
+		}
+		maxDur := int32(rng.IntN(60) + 1)
+		var timeout int32
+		if rng.IntN(3) != 0 {
+			timeout = int32((rng.IntN(12) + 1) * 300)
+		}
+		return workloadsv1alpha1.Disruption{
+			DaysOfWeek:                       days,
+			MaxAllowedWindows:                maxWin,
+			MaxNonDisruptionDurationDays:     maxDur,
+			EnforcedDisruptionTimeoutSeconds: timeout,
+		}
+	}
+
+	targetNS := &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "tenant-perf",
+			Labels: map[string]string{"tier": "performance", "env": "prod"},
+		},
+	}
+
+	for iter := range 200 {
+		nCluster := rng.IntN(4)
+		clusterWide := make([]workloadsv1alpha1.WorkloadClassGuardrail, 0, nCluster)
+		for i := range nCluster {
+			clusterWide = append(clusterWide, workloadsv1alpha1.WorkloadClassGuardrail{
+				ObjectMeta: metav1.ObjectMeta{Name: "cw-" + string(rune('a'+i))},
+				Spec: workloadsv1alpha1.WorkloadClassGuardrailSpec{
+					Constraints: workloadsv1alpha1.Constraints{Disruption: randomDisruption()},
+				},
+			})
+		}
+
+		nInScope := rng.IntN(4)
+		inScope := make([]workloadsv1alpha1.WorkloadClassGuardrail, 0, nInScope)
+		for i := range nInScope {
+			inScope = append(inScope, workloadsv1alpha1.WorkloadClassGuardrail{
+				ObjectMeta: metav1.ObjectMeta{Name: "in-" + string(rune('a'+i))},
+				Spec: workloadsv1alpha1.WorkloadClassGuardrailSpec{
+					Selector: &workloadsv1alpha1.GuardrailSelector{
+						NamespaceSelector: &metav1.LabelSelector{
+							MatchLabels: map[string]string{"tier": "performance"},
+						},
+					},
+					Constraints: workloadsv1alpha1.Constraints{Disruption: randomDisruption()},
+				},
+			})
+		}
+
+		nOut := rng.IntN(4) + 1
+		outOfScope := make([]workloadsv1alpha1.WorkloadClassGuardrail, 0, nOut)
+		for i := range nOut {
+			outOfScope = append(outOfScope, workloadsv1alpha1.WorkloadClassGuardrail{
+				ObjectMeta: metav1.ObjectMeta{Name: "out-" + string(rune('a'+i))},
+				Spec: workloadsv1alpha1.WorkloadClassGuardrailSpec{
+					Selector: &workloadsv1alpha1.GuardrailSelector{
+						NamespaceSelector: &metav1.LabelSelector{
+							MatchLabels: map[string]string{"tier": "other"},
+						},
+					},
+					Contact:     "other-team@example.com",
+					Constraints: workloadsv1alpha1.Constraints{Disruption: randomDisruption()},
+				},
+			})
+		}
+
+		clusterOnly, err := MergeGuardrailsForNamespace(clusterWide, targetNS)
+		if err != nil {
+			t.Fatalf("iter %d: cluster-only merge failed: %v", iter, err)
+		}
+
+		clusterAndIn := append(slices.Clone(clusterWide), inScope...)
+		mergedIn, err := MergeGuardrailsForNamespace(clusterAndIn, targetNS)
+		if err != nil {
+			t.Fatalf("iter %d: cluster+inScope merge failed: %v", iter, err)
+		}
+
+		all := append(slices.Clone(clusterAndIn), outOfScope...)
+		mergedAll, err := MergeGuardrailsForNamespace(all, targetNS)
+		if err != nil {
+			t.Fatalf("iter %d: all merge failed: %v", iter, err)
+		}
+
+		// Out-of-scope guardrails must produce zero change.
+		assertMergedGuardrailEqual(t, iter, mergedIn, mergedAll)
+
+		// Merged limits must always be at least as strict as cluster-wide guardrails alone.
+		assertMergedAtLeastAsStrict(t, iter, clusterOnly, mergedAll)
+	}
+}
+
+func assertMergedGuardrailEqual(t *testing.T, iter int, want, got MergedGuardrail) {
+	t.Helper()
+	if !slices.Equal(got.Disruption.DaysOfWeek, want.Disruption.DaysOfWeek) ||
+		got.Disruption.MaxAllowedWindows != want.Disruption.MaxAllowedWindows ||
+		got.Disruption.MaxNonDisruptionDurationDays != want.Disruption.MaxNonDisruptionDurationDays ||
+		got.Disruption.EnforcedDisruptionTimeoutSeconds != want.Disruption.EnforcedDisruptionTimeoutSeconds ||
+		got.DisjointDaysOfWeek != want.DisjointDaysOfWeek ||
+		!slices.Equal(got.Contacts, want.Contacts) ||
+		got.GuardrailCount != want.GuardrailCount {
+		t.Fatalf("iter %d: out-of-scope guardrails changed merged result:\nwithout out-of-scope: %+v\nwith out-of-scope:    %+v",
+			iter, want, got)
+	}
+}
+
+func assertMergedAtLeastAsStrict(t *testing.T, iter int, baseline, tighter MergedGuardrail) {
+	t.Helper()
+	if baseline.DisjointDaysOfWeek && !tighter.DisjointDaysOfWeek {
+		t.Fatalf("iter %d: scoped guardrail relaxed disjoint daysOfWeek", iter)
+	}
+	if len(baseline.Disruption.DaysOfWeek) > 0 && !tighter.DisjointDaysOfWeek {
+		if len(tighter.Disruption.DaysOfWeek) == 0 {
+			t.Fatalf("iter %d: scoped guardrail removed daysOfWeek restriction %v", iter, baseline.Disruption.DaysOfWeek)
+		}
+		if !IsSubset(tighter.Disruption.DaysOfWeek, baseline.Disruption.DaysOfWeek) {
+			t.Fatalf("iter %d: merged daysOfWeek %v is not a subset of cluster-wide %v",
+				iter, tighter.Disruption.DaysOfWeek, baseline.Disruption.DaysOfWeek)
+		}
+	}
+	if baseline.Disruption.MaxAllowedWindows > 0 {
+		if tighter.Disruption.MaxAllowedWindows <= 0 || tighter.Disruption.MaxAllowedWindows > baseline.Disruption.MaxAllowedWindows {
+			t.Fatalf("iter %d: MaxAllowedWindows relaxed from %d to %d",
+				iter, baseline.Disruption.MaxAllowedWindows, tighter.Disruption.MaxAllowedWindows)
+		}
+	}
+	if baseline.Disruption.MaxNonDisruptionDurationDays > 0 {
+		if tighter.Disruption.MaxNonDisruptionDurationDays <= 0 || tighter.Disruption.MaxNonDisruptionDurationDays > baseline.Disruption.MaxNonDisruptionDurationDays {
+			t.Fatalf("iter %d: MaxNonDisruptionDurationDays relaxed from %d to %d",
+				iter, baseline.Disruption.MaxNonDisruptionDurationDays, tighter.Disruption.MaxNonDisruptionDurationDays)
+		}
+	}
+	if baseline.Disruption.EnforcedDisruptionTimeoutSeconds > 0 {
+		if tighter.Disruption.EnforcedDisruptionTimeoutSeconds <= 0 || tighter.Disruption.EnforcedDisruptionTimeoutSeconds > baseline.Disruption.EnforcedDisruptionTimeoutSeconds {
+			t.Fatalf("iter %d: EnforcedDisruptionTimeoutSeconds relaxed from %d to %d",
+				iter, baseline.Disruption.EnforcedDisruptionTimeoutSeconds, tighter.Disruption.EnforcedDisruptionTimeoutSeconds)
+		}
+	}
+}
+
+func TestFormatViolationMessage(t *testing.T) {
+	tests := []struct {
+		name       string
+		violations []string
+		contacts   []string
+		want       string
+	}{
+		{
+			name:       "no violations returns empty string",
+			violations: nil,
+			contacts:   []string{"perf-platform@example.com"},
+			want:       "",
+		},
+		{
+			name:       "single contact appended",
+			violations: []string{"too many windows"},
+			contacts:   []string{"perf-platform@example.com"},
+			want:       "too many windows; contact: perf-platform@example.com",
+		},
+		{
+			name:       "multiple contacts deduplicated, trimmed, and sorted",
+			violations: []string{"violation 1", "violation 2"},
+			contacts:   []string{" zeta@example.com ", "alpha@example.com", "zeta@example.com", "  "},
+			want:       "violation 1; violation 2; contact: alpha@example.com, zeta@example.com",
+		},
+		{
+			name:       "absent contact uses fallback message",
+			violations: []string{"violation 1"},
+			contacts:   nil,
+			want:       "violation 1; Contact your cluster administrator.",
+		},
+		{
+			name:       "whitespace-only contacts use fallback message",
+			violations: []string{"violation 1"},
+			contacts:   []string{"", "   "},
+			want:       "violation 1; Contact your cluster administrator.",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := FormatViolationMessage(tt.violations, tt.contacts); got != tt.want {
+				t.Errorf("FormatViolationMessage() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+
+	t.Run("end-to-end violation message includes contact and never leaks guardrail names", func(t *testing.T) {
+		secretClusterName := "internal-cluster-baseline-xyz"
+		secretScopedName := "secret-perf-tier-guardrail-999"
+
+		ns := &corev1.Namespace{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:   "perf-app",
+				Labels: map[string]string{"tier": "performance"},
+			},
+		}
+		guardrails := []workloadsv1alpha1.WorkloadClassGuardrail{
+			{
+				ObjectMeta: metav1.ObjectMeta{Name: secretClusterName},
+				Spec: workloadsv1alpha1.WorkloadClassGuardrailSpec{
+					Contact: "platform-core@example.com",
+					Constraints: workloadsv1alpha1.Constraints{
+						Disruption: workloadsv1alpha1.Disruption{
+							DaysOfWeek:                   []string{"Monday", "Tuesday", "Wednesday", "Thursday", "Friday"},
+							MaxAllowedWindows:            3,
+							MaxNonDisruptionDurationDays: 30,
+						},
+					},
+				},
+			},
+			{
+				ObjectMeta: metav1.ObjectMeta{Name: secretScopedName},
+				Spec: workloadsv1alpha1.WorkloadClassGuardrailSpec{
+					Selector: &workloadsv1alpha1.GuardrailSelector{
+						NamespaceSelector: &metav1.LabelSelector{
+							MatchLabels: map[string]string{"tier": "performance"},
+						},
+					},
+					Contact: "perf-platform@example.com",
+					Constraints: workloadsv1alpha1.Constraints{
+						Disruption: workloadsv1alpha1.Disruption{
+							DaysOfWeek:                   []string{"Monday", "Tuesday", "Wednesday", "Thursday"},
+							MaxAllowedWindows:            1,
+							MaxNonDisruptionDurationDays: 14,
+						},
+					},
+				},
+			},
+		}
+
+		wc := &workloadsv1alpha1.WorkloadClass{
+			ObjectMeta: metav1.ObjectMeta{Name: "payments", Namespace: "perf-app"},
+			Spec: workloadsv1alpha1.WorkloadClassSpec{
+				DisruptionPolicy: workloadsv1alpha1.DisruptionPolicy{
+					AllowedDisruptionWindows: []workloadsv1alpha1.DisruptionWindow{
+						{Name: "w1", DaysOfWeek: []string{"Friday"}},
+						{Name: "w2", DaysOfWeek: []string{"Monday"}},
+					},
+					MaxNonDisruptionDurationDays: 20,
+				},
+			},
+		}
+
+		merged, err := MergeGuardrailsForNamespace(guardrails, ns)
+		if err != nil {
+			t.Fatalf("MergeGuardrailsForNamespace() failed: %v", err)
+		}
+		violations := EffectiveGuardrailViolations(wc, merged)
+		if len(violations) == 0 {
+			t.Fatal("expected violations, got none")
+		}
+		msg := FormatViolationMessage(violations, merged.Contacts)
+		if !strings.Contains(msg, "contact: perf-platform@example.com, platform-core@example.com") {
+			t.Errorf("formatted message missing expected contacts: %q", msg)
+		}
+		if strings.Contains(msg, secretClusterName) || strings.Contains(msg, secretScopedName) {
+			t.Errorf("formatted message leaked guardrail name: %q", msg)
+		}
+	})
+
+	t.Run("disjoint days violation includes contact and never leaks guardrail names", func(t *testing.T) {
+		secretA := "secret-weekend-only"
+		secretB := "secret-weekday-only"
+
+		merged := MergeGuardrails([]workloadsv1alpha1.WorkloadClassGuardrail{
+			{
+				ObjectMeta: metav1.ObjectMeta{Name: secretA},
+				Spec: workloadsv1alpha1.WorkloadClassGuardrailSpec{
+					Contact: "ops@example.com",
+					Constraints: workloadsv1alpha1.Constraints{
+						Disruption: workloadsv1alpha1.Disruption{
+							DaysOfWeek:                   []string{"Saturday", "Sunday"},
+							MaxNonDisruptionDurationDays: 30,
+						},
+					},
+				},
+			},
+			{
+				ObjectMeta: metav1.ObjectMeta{Name: secretB},
+				Spec: workloadsv1alpha1.WorkloadClassGuardrailSpec{
+					Constraints: workloadsv1alpha1.Constraints{
+						Disruption: workloadsv1alpha1.Disruption{
+							DaysOfWeek:                   []string{"Monday"},
+							MaxNonDisruptionDurationDays: 30,
+						},
+					},
+				},
+			},
+		})
+
+		wc := &workloadsv1alpha1.WorkloadClass{
+			Spec: workloadsv1alpha1.WorkloadClassSpec{
+				DisruptionPolicy: workloadsv1alpha1.DisruptionPolicy{
+					MaxNonDisruptionDurationDays: 7,
+				},
+			},
+		}
+
+		violations := EffectiveGuardrailViolations(wc, merged)
+		msg := FormatViolationMessage(violations, merged.Contacts)
+		if !strings.Contains(msg, DisjointDaysOfWeekMessage) {
+			t.Errorf("expected disjoint days message in %q", msg)
+		}
+		if !strings.Contains(msg, "contact: ops@example.com") {
+			t.Errorf("expected contact in %q", msg)
+		}
+		if strings.Contains(msg, secretA) || strings.Contains(msg, secretB) {
+			t.Errorf("disjoint message leaked guardrail name: %q", msg)
+		}
+	})
 }
