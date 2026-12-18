@@ -59,16 +59,18 @@ func Run(cmd *exec.Cmd) (string, error) {
 	return string(output), nil
 }
 
-// InstallCertManager installs the cert-manager bundle and waits for its webhook to become available.
+// InstallCertManager installs the cert-manager bundle and waits for its deployments to become available.
 func InstallCertManager() error {
 	url := fmt.Sprintf(certmanagerURLTmpl, certmanagerVersion)
 	cmd := exec.Command("kubectl", "apply", "-f", url)
 	if _, err := Run(cmd); err != nil {
 		return err
 	}
-	// Wait for cert-manager-webhook to be ready, which can take time if cert-manager
-	// was re-installed after uninstalling on a cluster.
-	cmd = exec.Command("kubectl", "wait", "deployment.apps/cert-manager-webhook",
+	// Wait for the controller, cainjector, and webhook to be ready: the webhook alone can be Available before
+	// cert-manager can issue the webhook serving certificate and inject its CA bundle. This can take time if
+	// cert-manager was re-installed after uninstalling on a cluster.
+	cmd = exec.Command("kubectl", "wait",
+		"deployment.apps/cert-manager", "deployment.apps/cert-manager-cainjector", "deployment.apps/cert-manager-webhook",
 		"--for", "condition=Available",
 		"--namespace", "cert-manager",
 		"--timeout", "5m",
@@ -81,7 +83,7 @@ func InstallCertManager() error {
 // UninstallCertManager uninstalls cert-manager and removes the leases it leaves behind.
 func UninstallCertManager() {
 	url := fmt.Sprintf(certmanagerURLTmpl, certmanagerVersion)
-	cmd := exec.Command("kubectl", "delete", "-f", url)
+	cmd := exec.Command("kubectl", "delete", "-f", url, "--ignore-not-found")
 	if _, err := Run(cmd); err != nil {
 		warnError(err)
 	}
@@ -133,12 +135,12 @@ func IsCertManagerCRDsInstalled() bool {
 // KIND_CLUSTER environment variable (default "kind"), using the KIND binary (default "kind").
 func LoadImageToKindClusterWithName(name string) error {
 	cluster := defaultKindCluster
-	if v, ok := os.LookupEnv("KIND_CLUSTER"); ok {
+	if v, ok := os.LookupEnv("KIND_CLUSTER"); ok && v != "" {
 		cluster = v
 	}
 	kindOptions := []string{"load", "docker-image", name, "--name", cluster}
 	kindBinary := defaultKindBinary
-	if v, ok := os.LookupEnv("KIND"); ok {
+	if v, ok := os.LookupEnv("KIND"); ok && v != "" {
 		kindBinary = v
 	}
 	cmd := exec.Command(kindBinary, kindOptions...)
