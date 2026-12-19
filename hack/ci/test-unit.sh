@@ -21,5 +21,12 @@ fi
 
 make test
 go tool cover -func=cover.out | tail -n 1
-git diff --exit-code
-test -z "$(git status --porcelain)"
+
+status="$(git status --porcelain)"
+if [[ -n "$status" ]]; then
+  echo "Working tree has uncommitted changes after 'make test':"
+  echo "$status"
+  git diff
+  echo "Run 'make manifests generate' and commit the result."
+  exit 1
+fi
