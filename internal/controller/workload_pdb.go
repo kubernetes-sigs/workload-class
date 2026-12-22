@@ -60,6 +60,7 @@ const (
 // +kubebuilder:rbac:groups=workloads.x-k8s.io,resources=workloadclasses/finalizers,verbs=update
 
 func (r *WorkloadClassReconciler) setupBudgets(mgr ctrl.Manager) error {
+	r.APIReader = mgr.GetAPIReader()
 	enqueue := handler.EnqueueRequestsFromMapFunc(func(_ context.Context, obj client.Object) []reconcile.Request {
 		ns := obj.GetNamespace()
 		if _, ok := obj.(*corev1.Namespace); ok {
@@ -137,7 +138,8 @@ func (r *WorkloadClassReconciler) reconcileBudgets(ctx context.Context, req ctrl
 	if err := r.planBudgets(ctx, ns, plan, classes.Items, pods.Items); err != nil {
 		return ctrl.Result{}, err
 	}
-	if err := r.applyBudgets(ctx, plan); err != nil {
+	delay, err := r.applyBudgets(ctx, plan)
+	if err != nil {
 		return ctrl.Result{}, err
 	}
 	for i := range classes.Items {
@@ -148,7 +150,7 @@ func (r *WorkloadClassReconciler) reconcileBudgets(ctx context.Context, req ctrl
 			}
 		}
 	}
-	return ctrl.Result{}, nil
+	return ctrl.Result{RequeueAfter: delay}, nil
 }
 
 func newBudgetPlan(budgets []policyv1.PodDisruptionBudget) *budgetPlan {
@@ -305,32 +307,20 @@ func (p *budgetPlan) allocate(key budgetKey, ns string) *policyv1.PodDisruptionB
 	}
 }
 
-func (r *WorkloadClassReconciler) applyBudgets(ctx context.Context, p *budgetPlan) error {
-	// Reserve existing partitions before assigning any new names.
-	for key, t := range p.desired {
-		var previous *policyv1.PodDisruptionBudget
-		for _, b := range p.existing[key.workloadID] {
-			if metav1.IsControlledBy(b, t.wc) {
-				previous = b
-				break
-			}
-		}
-		if previous == nil && !t.create {
-			continue
-		}
-		if err := r.syncPartition(ctx, p, key, t, previous); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
 func (r *WorkloadClassReconciler) syncPartition(ctx context.Context, p *budgetPlan, key budgetKey, t budgetTarget, previous *policyv1.PodDisruptionBudget) error {
 	var b *policyv1.PodDisruptionBudget
 	if previous == nil {
 		b = p.allocate(key, t.wc.Namespace)
 	} else {
 		b = previous.DeepCopy()
+		delete(b.Annotations, emptySince)
+		if !metav1.IsControlledBy(previous, t.wc) {
+			// Transfer ownership and policy in one resourceVersion-guarded update.
+			// A lease belongs to the previous owner, never to the workload name.
+			b.OwnerReferences = slices.DeleteFunc(b.OwnerReferences, func(ref metav1.OwnerReference) bool { return ref.Controller != nil && *ref.Controller })
+			delete(b.Annotations, "workloads.x-k8s.io/bypass-owner")
+			delete(b.Annotations, "workloads.x-k8s.io/bypass-expiration")
+		}
 	}
 	if err := controllerutil.SetControllerReference(t.wc, b, r.Scheme); err != nil {
 		return err

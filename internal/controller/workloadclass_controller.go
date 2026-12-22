@@ -72,6 +72,8 @@ const (
 type WorkloadClassReconciler struct {
 	// EnableWorkloadPDBs registers the namespace-scoped PDB controller.
 	EnableWorkloadPDBs bool
+	// APIReader confirms cached identities before deleting managed budgets.
+	APIReader client.Reader
 	client.Client
 	Scheme *runtime.Scheme
 
