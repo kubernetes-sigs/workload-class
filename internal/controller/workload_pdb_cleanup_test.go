@@ -277,3 +277,19 @@ func TestBudgetCleanupStaleOwnership(t *testing.T) {
 	}
 	g.Expect(f.budget(t)).To(Equal(before))
 }
+
+func TestEmptyBudgetDoesNotCoverAnotherWorkload(t *testing.T) {
+	g := NewWithT(t)
+	f := newCleanupFixture(t)
+	f.sweep(t)
+	original := f.budget(t)
+	g.Expect(f.Delete(t.Context(), f.pod)).To(Succeed())
+	g.Expect(f.sweep(t)).To(Equal(testEmptyWorkloadGrace))
+	f.set.Name, f.set.UID = "other", "other-uid"
+	g.Expect(f.Create(t.Context(), f.set)).To(Succeed())
+	f.pod.Name, f.pod.UID = "other-0", "new-pod"
+	f.pod.OwnerReferences[0] = *metav1.NewControllerRef(f.set, appsv1.SchemeGroupVersion.WithKind("StatefulSet"))
+	g.Expect(f.Create(t.Context(), f.pod)).To(Succeed())
+	f.sweep(t)
+	g.Expect(f.budget(t).UID).NotTo(Equal(original.UID))
+}

@@ -102,6 +102,7 @@ type budgetTarget struct {
 	create   bool
 }
 type budgetPlan struct {
+	members  memberIndex
 	desired  map[budgetKey]budgetTarget
 	skipped  map[types.UID]map[string]bool
 	active   map[workloadID]bool
@@ -242,6 +243,7 @@ func (r *WorkloadClassReconciler) planBudgets(ctx context.Context, ns string, p 
 		}
 		members.add(budgetMember{id, pod})
 	}
+	p.members = members
 	for key, c := range candidates {
 		sel, err := utils.WorkloadSelector(c.workload.Selector, c.wc, classes, enforced)
 		if err != nil {

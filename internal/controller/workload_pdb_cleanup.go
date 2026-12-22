@@ -26,6 +26,7 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	batchv1 "k8s.io/api/batch/v1"
+	corev1 "k8s.io/api/core/v1"
 	policyv1 "k8s.io/api/policy/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -114,7 +115,9 @@ func (r *WorkloadClassReconciler) retireBudget(ctx context.Context, p *budgetPla
 	if current.UID != b.UID || current.ResourceVersion != b.ResourceVersion || !utils.IsManagedPDB(current) || !current.DeletionTimestamp.IsZero() {
 		return time.Second, nil
 	}
-	if !p.active[id] {
+	// A grace period must never cause a retained budget to cover a
+	// different workload that starts using the same labels.
+	if !p.active[id] && !selectsForeignPod(current.Spec.Selector, id, p.members) {
 		live, err := r.workloadExists(ctx, b.Namespace, id)
 		if err != nil {
 			return 0, err
@@ -165,5 +168,22 @@ func (r *WorkloadClassReconciler) waitForReplicas(ctx context.Context, b *policy
 		metav1.SetMetaDataAnnotation(&b.ObjectMeta, emptySince, now.Format(time.RFC3339Nano))
 		return emptyGrace, r.Update(ctx, b)
 	}
-	return max(0, first.Add(emptyGrace).Sub(now)), nil
+	if remaining := first.Add(emptyGrace).Sub(now); remaining > 0 {
+		return remaining, nil
+	}
+	// A returning Pod may not have reached our informer at the deadline.
+	sel, err := metav1.LabelSelectorAsSelector(b.Spec.Selector)
+	if err != nil {
+		return 0, err
+	}
+	var pods corev1.PodList
+	if err := r.APIReader.List(ctx, &pods, client.InNamespace(b.Namespace), client.MatchingLabelsSelector{Selector: sel}); err != nil {
+		return 0, err
+	}
+	for i := range pods.Items {
+		if pods.Items[i].DeletionTimestamp.IsZero() && !isPodTerminal(&pods.Items[i]) {
+			return time.Second, nil
+		}
+	}
+	return 0, nil
 }
