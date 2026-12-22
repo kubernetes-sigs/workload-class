@@ -18,6 +18,7 @@ package v1alpha1
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -52,8 +53,8 @@ type WorkloadClassGuardrailCustomValidator struct {
 func (v *WorkloadClassGuardrailCustomValidator) ValidateCreate(ctx context.Context, obj *workloadsv1alpha1.WorkloadClassGuardrail) (admission.Warnings, error) {
 	workloadclassguardraillog.Info("Validation for WorkloadClassGuardrail upon creation", "name", obj.GetName())
 
-	if err := utils.WeekdaysValid(obj.Spec.Constraints.Disruption.DaysOfWeek); err != nil {
-		return []string{err.Error()}, err
+	if warnings, err := validateGuardrailSpec(obj); err != nil {
+		return warnings, err
 	}
 
 	return v.validateAgainstWorkloadClasses(ctx, obj)
@@ -63,11 +64,30 @@ func (v *WorkloadClassGuardrailCustomValidator) ValidateCreate(ctx context.Conte
 func (v *WorkloadClassGuardrailCustomValidator) ValidateUpdate(ctx context.Context, _, newObj *workloadsv1alpha1.WorkloadClassGuardrail) (admission.Warnings, error) {
 	workloadclassguardraillog.Info("Validation for WorkloadClassGuardrail upon update", "name", newObj.GetName())
 
-	if err := utils.WeekdaysValid(newObj.Spec.Constraints.Disruption.DaysOfWeek); err != nil {
-		return []string{err.Error()}, err
+	if warnings, err := validateGuardrailSpec(newObj); err != nil {
+		return warnings, err
 	}
 
 	return v.validateAgainstWorkloadClasses(ctx, newObj)
+}
+
+// validateGuardrailSpec checks the guardrail on its own, independent of existing WorkloadClasses. It applies the
+// same checks as the WorkloadClassGuardrail controller, so invalid guardrails are rejected at admission rather
+// than only surfacing later as Validated=False. All violations are reported together in one admission response.
+func validateGuardrailSpec(g *workloadsv1alpha1.WorkloadClassGuardrail) (admission.Warnings, error) {
+	var errs []string
+	if err := utils.WeekdaysValid(g.Spec.Constraints.Disruption.DaysOfWeek); err != nil {
+		errs = append(errs, err.Error())
+	}
+	if violations := utils.ValidatePlacementConstraints(g.Spec.Constraints.Placement); len(violations) > 0 {
+		errs = append(errs, fmt.Sprintf("invalid constraints.placement: %s", strings.Join(violations, "; ")))
+	}
+	if len(errs) == 0 {
+		return nil, nil
+	}
+
+	err := errors.New(strings.Join(errs, "; "))
+	return []string{err.Error()}, err
 }
 
 // ValidateDelete implements webhook.CustomValidator for WorkloadClassGuardrail.
