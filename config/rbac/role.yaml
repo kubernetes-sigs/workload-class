@@ -47,6 +47,7 @@ rules:
   - workloads.x-k8s.io
   resources:
   - workloadclasses
+  - workloadclassguardrails
   verbs:
   - get
   - list
@@ -55,7 +56,6 @@ rules:
   - workloads.x-k8s.io
   resources:
   - workloadclasses/finalizers
-  - workloadclassguardrails/finalizers
   verbs:
   - update
 - apiGroups:
@@ -67,15 +67,3 @@ rules:
   - get
   - patch
   - update
-- apiGroups:
-  - workloads.x-k8s.io
-  resources:
-  - workloadclassguardrails
-  verbs:
-  - create
-  - delete
-  - get
-  - list
-  - patch
-  - update
-  - watch
