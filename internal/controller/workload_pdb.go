@@ -102,12 +102,13 @@ type budgetTarget struct {
 	create   bool
 }
 type budgetPlan struct {
-	members  memberIndex
-	desired  map[budgetKey]budgetTarget
-	skipped  map[types.UID]map[string]bool
-	active   map[workloadID]bool
-	existing map[workloadID][]*policyv1.PodDisruptionBudget
-	names    map[string]bool
+	partitions map[workloadID]int
+	members    memberIndex
+	desired    map[budgetKey]budgetTarget
+	skipped    map[types.UID]map[string]bool
+	active     map[workloadID]bool
+	existing   map[workloadID][]*policyv1.PodDisruptionBudget
+	names      map[string]bool
 }
 
 func (r *WorkloadClassReconciler) reconcileBudgets(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
@@ -323,6 +324,16 @@ func (r *WorkloadClassReconciler) syncPartition(ctx context.Context, p *budgetPl
 			delete(b.Annotations, "workloads.x-k8s.io/bypass-owner")
 			delete(b.Annotations, "workloads.x-k8s.io/bypass-expiration")
 		}
+	}
+	// On a label change Kubernetes queues the Pod's new PDB, not the
+	// one it left. Record changes to the partition layout so split and
+	// merge also trigger a recount of the surviving budget. This does not
+	// change on ordinary replica churn or require writing PDB status.
+	const partitionCount = "workloads.x-k8s.io/partition-count"
+	if count := p.partitions[key.workloadID]; count > 1 {
+		b.Annotations[partitionCount] = strconv.Itoa(count)
+	} else {
+		delete(b.Annotations, partitionCount)
 	}
 	if err := controllerutil.SetControllerReference(t.wc, b, r.Scheme); err != nil {
 		return err

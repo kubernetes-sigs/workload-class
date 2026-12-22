@@ -63,6 +63,12 @@ func (p *budgetPlan) assign() map[budgetKey]*policyv1.PodDisruptionBudget {
 
 func (r *WorkloadClassReconciler) applyBudgets(ctx context.Context, p *budgetPlan) (time.Duration, error) {
 	assigned := p.assign()
+	p.partitions = make(map[workloadID]int)
+	for key, t := range p.desired {
+		if t.create || assigned[key] != nil {
+			p.partitions[key.workloadID]++
+		}
+	}
 	keys := slices.SortedFunc(maps.Keys(p.desired), func(a, b budgetKey) int {
 		return strings.Compare(p.desired[a].wc.Name, p.desired[b].wc.Name)
 	})
