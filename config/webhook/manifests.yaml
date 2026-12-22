@@ -11,7 +11,7 @@ webhooks:
       name: webhook-service
       namespace: system
       path: /validate-disruption
-  failurePolicy: Ignore
+  failurePolicy: Fail
   name: vpoddisruption.workloads.x-k8s.io
   rules:
   - apiGroups:

@@ -61,7 +61,7 @@ func TestHandle(t *testing.T) {
 		Status: workloadsv1alpha1.WorkloadClassStatus{
 			Conditions: []metav1.Condition{
 				{
-					Type:    conditionTypeMaintenanceAllowed,
+					Type:    workloadsv1alpha1.ConditionTypeMaintenanceAllowed,
 					Status:  metav1.ConditionFalse,
 					Message: "The current time is outside of every allowed disruption window",
 				},

@@ -96,7 +96,7 @@ var _ = Describe("DisruptionWebhook", func() {
 		})
 		if maintenanceMessage != "" {
 			meta.SetStatusCondition(&wc.Status.Conditions, metav1.Condition{
-				Type: conditionTypeMaintenanceAllowed, Status: metav1.ConditionFalse,
+				Type: workloadsv1alpha1.ConditionTypeMaintenanceAllowed, Status: metav1.ConditionFalse,
 				Reason: "OutsideDisruptionWindow", Message: maintenanceMessage,
 			})
 		}
@@ -143,7 +143,7 @@ var _ = Describe("DisruptionWebhook", func() {
 		namespace = newNamespace(nil)
 	})
 
-	It("is installed for pods/eviction with failurePolicy Ignore and a 5s timeout", func() {
+	It("is installed for pods/eviction with failurePolicy Fail and a 5s timeout", func() {
 		configs := &admissionregistrationv1.ValidatingWebhookConfigurationList{}
 		Expect(k8sClient.List(ctx, configs)).To(Succeed())
 		var found *admissionregistrationv1.ValidatingWebhook
@@ -155,7 +155,7 @@ var _ = Describe("DisruptionWebhook", func() {
 			}
 		}
 		Expect(found).NotTo(BeNil())
-		Expect(found.FailurePolicy).To(HaveValue(Equal(admissionregistrationv1.Ignore)))
+		Expect(found.FailurePolicy).To(HaveValue(Equal(admissionregistrationv1.Fail)))
 		Expect(found.TimeoutSeconds).To(HaveValue(BeEquivalentTo(5)))
 		Expect(found.SideEffects).To(HaveValue(Equal(admissionregistrationv1.SideEffectClassNone)))
 		Expect(found.Rules).To(ConsistOf(SatisfyAll(
@@ -180,7 +180,7 @@ var _ = Describe("DisruptionWebhook", func() {
 		expectDenied(k8sClient, pod, "Eviction blocked for WorkloadClass web", maintenanceDenied)
 
 		By("denying without a MaintenanceAllowed message")
-		meta.RemoveStatusCondition(&wc.Status.Conditions, conditionTypeMaintenanceAllowed)
+		meta.RemoveStatusCondition(&wc.Status.Conditions, workloadsv1alpha1.ConditionTypeMaintenanceAllowed)
 		Expect(k8sClient.Status().Update(ctx, wc)).To(Succeed())
 		waitForCached(wc)
 		expectDenied(k8sClient, pod, "WorkloadClass web is not ready for maintenance")

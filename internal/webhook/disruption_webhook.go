@@ -31,8 +31,6 @@ import (
 	workloadsv1alpha1 "sigs.k8s.io/workload-class/api/v1alpha1"
 )
 
-const conditionTypeMaintenanceAllowed = "MaintenanceAllowed"
-
 // DisruptionWebhookPath is the path the DisruptionWebhook is served on. It must match the path in the
 // +kubebuilder:webhook marker below.
 const DisruptionWebhookPath = "/validate-disruption"
@@ -40,18 +38,13 @@ const DisruptionWebhookPath = "/validate-disruption"
 // The webhook only receives pods/eviction requests, so a Pod delete that does not go through the Eviction API is
 // never intercepted.
 //
-// failurePolicy is Ignore: if the webhook cannot be reached (e.g. the controller is down or being rolled out), the
-// API server admits the eviction instead of rejecting every eviction in the cluster, which would block node drains,
-// node upgrades, and cluster autoscaler scale-down. The Per-Pod PodDisruptionBudgets managed by the WorkloadClass
-// controller keep enforcing the disruption policy while the webhook is unavailable. Pods without a controller-managed
-// Per-Pod PodDisruptionBudget lose disruption-window enforcement while the webhook is unavailable: Pods covered by a
-// user-created PodDisruptionBudget (which do not get a Per-Pod PodDisruptionBudget) and newly created Pods that the
-// controller has not yet reconciled.
+// Fail closed: a workload budget can be open for an authorized subject or absent
+// entirely. Only the eviction webhook checks who may disrupt which Pods.
 //
 // The namespaceSelector that excludes kube-system and the controller's own namespace (so that draining the node of
 // the controller Pod cannot deadlock on the webhook) is added in config/default, since the marker cannot express it.
 //
-// +kubebuilder:webhook:path=/validate-disruption,mutating=false,failurePolicy=ignore,sideEffects=None,timeoutSeconds=5,groups="",resources=pods/eviction,verbs=create,versions=v1,name=vpoddisruption.workloads.x-k8s.io,admissionReviewVersions=v1
+// +kubebuilder:webhook:path=/validate-disruption,mutating=false,failurePolicy=fail,sideEffects=None,timeoutSeconds=5,groups="",resources=pods/eviction,verbs=create,versions=v1,name=vpoddisruption.workloads.x-k8s.io,admissionReviewVersions=v1
 
 // The webhook reads the evicted Pod, its Namespace, and the WorkloadClasses in the Namespace from the manager's cache.
 //
@@ -66,21 +59,32 @@ type DisruptionWebhook struct {
 // SetupDisruptionWebhookWithManager registers the DisruptionWebhook with the manager's webhook server.
 func SetupDisruptionWebhookWithManager(mgr ctrl.Manager) error {
 	// Pre-register informers so the cache syncs at manager startup rather than lazily inside the 5s timeout of the
-	// first pods/eviction request (no controller watches Namespaces).
+	// first pods/eviction request.
+	var synced []func() bool
 	for _, obj := range []client.Object{
 		&corev1.Pod{},
 		&corev1.Namespace{},
 		&workloadsv1alpha1.WorkloadClass{},
 	} {
-		if _, err := mgr.GetCache().GetInformer(context.Background(), obj); err != nil {
+		informer, err := mgr.GetCache().GetInformer(context.Background(), obj)
+		if err != nil {
 			return err
 		}
+		synced = append(synced, informer.HasSynced)
 	}
 
 	mgr.GetWebhookServer().Register(DisruptionWebhookPath, &admission.Webhook{
 		Handler: &DisruptionWebhook{Client: mgr.GetClient()},
 	})
-	return nil
+	started := mgr.GetWebhookServer().StartedChecker()
+	return mgr.AddReadyzCheck("disruption-webhook", func(req *http.Request) error {
+		for _, ready := range synced {
+			if !ready() {
+				return fmt.Errorf("eviction admission cache not synced")
+			}
+		}
+		return started(req)
+	})
 }
 
 // Handle handles admission requests for Pod evictions.
@@ -139,7 +143,7 @@ func (v *DisruptionWebhook) Handle(ctx context.Context, req admission.Request) a
 		return admission.Allowed("Workload class is overdue for maintenance, bypassing constraints")
 	default:
 		for _, cond := range bestWC.Status.Conditions {
-			if cond.Type == conditionTypeMaintenanceAllowed && cond.Message != "" {
+			if cond.Type == workloadsv1alpha1.ConditionTypeMaintenanceAllowed && cond.Message != "" {
 				return admission.Denied(fmt.Sprintf("Eviction blocked for WorkloadClass %s: %s", bestWC.Name, cond.Message))
 			}
 		}
