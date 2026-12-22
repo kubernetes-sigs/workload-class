@@ -198,7 +198,8 @@ func main() {
 		os.Exit(1)
 	}
 	// nolint:goconst
-	if os.Getenv("ENABLE_WEBHOOKS") != "false" {
+	webhooksEnabled := os.Getenv("ENABLE_WEBHOOKS") != "false"
+	if webhooksEnabled {
 		if err := webhookv1alpha1.SetupWorkloadClassGuardrailWebhookWithManager(mgr); err != nil {
 			setupLog.Error(err, "Failed to create webhook", "webhook", "WorkloadClassGuardrail")
 			os.Exit(1)
@@ -209,8 +210,9 @@ func main() {
 		}
 	}
 	if err := (&controller.WorkloadClassReconciler{
-		Client: mgr.GetClient(),
-		Scheme: mgr.GetScheme(),
+		EnableWorkloadPDBs: webhooksEnabled,
+		Client:             mgr.GetClient(),
+		Scheme:             mgr.GetScheme(),
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "workloadclass")
 		os.Exit(1)

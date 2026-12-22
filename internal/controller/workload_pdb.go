@@ -102,13 +102,14 @@ type budgetTarget struct {
 	create   bool
 }
 type budgetPlan struct {
-	partitions map[workloadID]int
-	members    memberIndex
-	desired    map[budgetKey]budgetTarget
-	skipped    map[types.UID]map[string]bool
-	active     map[workloadID]bool
-	existing   map[workloadID][]*policyv1.PodDisruptionBudget
-	names      map[string]bool
+	partitions    map[workloadID]int
+	members       memberIndex
+	userSelectors []labels.Selector
+	desired       map[budgetKey]budgetTarget
+	skipped       map[types.UID]map[string]bool
+	active        map[workloadID]bool
+	existing      map[workloadID][]*policyv1.PodDisruptionBudget
+	names         map[string]bool
 }
 
 func (r *WorkloadClassReconciler) reconcileBudgets(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
@@ -136,7 +137,12 @@ func (r *WorkloadClassReconciler) reconcileBudgets(ctx context.Context, req ctrl
 	if err := r.List(ctx, &budgets, client.InNamespace(ns)); err != nil {
 		return ctrl.Result{}, err
 	}
+	userSelectors, err := utils.UserPDBSelectors(budgets.Items)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
 	plan := newBudgetPlan(budgets.Items)
+	plan.userSelectors = userSelectors
 	if err := r.planBudgets(ctx, ns, plan, classes.Items, pods.Items); err != nil {
 		return ctrl.Result{}, err
 	}
@@ -221,6 +227,7 @@ func (r *WorkloadClassReconciler) planBudgets(ctx context.Context, ns string, p 
 		return err != nil
 	})
 	candidates := map[budgetKey]budgetCandidate{}
+	userCovered := map[workloadID]bool{}
 	members := memberIndex{byLabel: make(map[labelPair][]budgetMember)}
 	for i := range pods {
 		pod := &pods[i]
@@ -236,6 +243,13 @@ func (r *WorkloadClassReconciler) planBudgets(ctx context.Context, ns string, p 
 		if w != nil {
 			id = workloadID{w.Kind, w.Name, w.UID}
 			p.active[id] = true
+			// Check all replicas, even those governed by another class or none.
+			for _, user := range p.userSelectors {
+				if user.Matches(labels.Set(pod.Labels)) {
+					userCovered[id] = true
+					break
+				}
+			}
 			if wc != nil {
 				candidates[budgetKey{id, wc.UID}] = budgetCandidate{wc, w}
 			}
@@ -246,6 +260,10 @@ func (r *WorkloadClassReconciler) planBudgets(ctx context.Context, ns string, p 
 	}
 	p.members = members
 	for key, c := range candidates {
+		if userCovered[key.workloadID] {
+			p.skip(c.wc, key.kind+"/"+key.name+" (user PDB)")
+			continue
+		}
 		sel, err := utils.WorkloadSelector(c.workload.Selector, c.wc, classes, enforced)
 		if err != nil {
 			return err
