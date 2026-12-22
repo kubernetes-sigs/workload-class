@@ -72,6 +72,9 @@ const (
 type WorkloadClassReconciler struct {
 	// EnableWorkloadPDBs registers the namespace-scoped PDB controller.
 	EnableWorkloadPDBs bool
+	// LeaseManagerNamespace excludes the manager's namespace from leasing.
+	// An empty value disables grants, as does disabling the eviction webhook.
+	LeaseManagerNamespace string
 	// APIReader confirms cached identities before deleting managed budgets.
 	APIReader client.Reader
 	client.Client

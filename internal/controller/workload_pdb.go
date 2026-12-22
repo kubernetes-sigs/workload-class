@@ -23,10 +23,12 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	eventsv1 "k8s.io/api/events/v1"
 	policyv1 "k8s.io/api/policy/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -84,6 +86,12 @@ func (r *WorkloadClassReconciler) setupBudgets(mgr ctrl.Manager) error {
 	for _, obj := range []client.Object{&appsv1.Deployment{}, &appsv1.ReplicaSet{}, &appsv1.DaemonSet{}, &appsv1.StatefulSet{}, &batchv1.Job{}} {
 		b.Watches(obj, enqueue, builder.WithPredicates(changed))
 	}
+	if r.LeaseManagerNamespace != "" {
+		b.Watches(&eventsv1.Event{}, enqueue, builder.WithPredicates(predicate.NewPredicateFuncs(func(obj client.Object) bool {
+			e := obj.(*eventsv1.Event)
+			return e.Reason == LeaseRequestReason && e.ReportingController == LeaseReporter && r.leasesEnabled(e.Namespace)
+		})))
+	}
 	return b.Complete(reconcile.Func(r.reconcileBudgets))
 }
 
@@ -102,6 +110,10 @@ type budgetTarget struct {
 	create   bool
 }
 type budgetPlan struct {
+	hints         leaseHints
+	leaseDelay    time.Duration
+	grace         map[workloadID]int64
+	governed      map[types.UID]budgetKey
 	partitions    map[workloadID]int
 	members       memberIndex
 	userSelectors []labels.Selector
@@ -146,6 +158,10 @@ func (r *WorkloadClassReconciler) reconcileBudgets(ctx context.Context, req ctrl
 	if err := r.planBudgets(ctx, ns, plan, classes.Items, pods.Items); err != nil {
 		return ctrl.Result{}, err
 	}
+	plan.hints, err = r.readLeaseHints(ctx, ns)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
 	delay, err := r.applyBudgets(ctx, plan)
 	if err != nil {
 		return ctrl.Result{}, err
@@ -158,11 +174,13 @@ func (r *WorkloadClassReconciler) reconcileBudgets(ctx context.Context, req ctrl
 			}
 		}
 	}
-	return ctrl.Result{RequeueAfter: delay}, nil
+	return ctrl.Result{RequeueAfter: minPositiveDuration(delay, plan.leaseDelay)}, nil
 }
 
 func newBudgetPlan(budgets []policyv1.PodDisruptionBudget) *budgetPlan {
 	p := &budgetPlan{
+		grace:    make(map[workloadID]int64),
+		governed: make(map[types.UID]budgetKey),
 		desired:  map[budgetKey]budgetTarget{},
 		active:   map[workloadID]bool{},
 		skipped:  map[types.UID]map[string]bool{},
@@ -243,6 +261,11 @@ func (r *WorkloadClassReconciler) planBudgets(ctx context.Context, ns string, p 
 		if w != nil {
 			id = workloadID{w.Kind, w.Name, w.UID}
 			p.active[id] = true
+			seconds := int64(corev1.DefaultTerminationGracePeriodSeconds)
+			if pod.Spec.TerminationGracePeriodSeconds != nil {
+				seconds = *pod.Spec.TerminationGracePeriodSeconds
+			}
+			p.grace[id] = max(p.grace[id], seconds)
 			// Check all replicas, even those governed by another class or none.
 			for _, user := range p.userSelectors {
 				if user.Matches(labels.Set(pod.Labels)) {
@@ -251,7 +274,9 @@ func (r *WorkloadClassReconciler) planBudgets(ctx context.Context, ns string, p 
 				}
 			}
 			if wc != nil {
-				candidates[budgetKey{id, wc.UID}] = budgetCandidate{wc, w}
+				key := budgetKey{id, wc.UID}
+				candidates[key] = budgetCandidate{wc, w}
+				p.governed[pod.UID] = key
 			}
 		} else if wc != nil {
 			p.skip(wc, "Pod/"+pod.Name+" (no supported workload)")
@@ -339,8 +364,7 @@ func (r *WorkloadClassReconciler) syncPartition(ctx context.Context, p *budgetPl
 			// Transfer ownership and policy in one resourceVersion-guarded update.
 			// A lease belongs to the previous owner, never to the workload name.
 			b.OwnerReferences = slices.DeleteFunc(b.OwnerReferences, func(ref metav1.OwnerReference) bool { return ref.Controller != nil && *ref.Controller })
-			delete(b.Annotations, "workloads.x-k8s.io/bypass-owner")
-			delete(b.Annotations, "workloads.x-k8s.io/bypass-expiration")
+			utils.ClearPDBLease(b)
 		}
 	}
 	// On a label change Kubernetes queues the Pod's new PDB, not the
@@ -361,6 +385,9 @@ func (r *WorkloadClassReconciler) syncPartition(ctx context.Context, p *budgetPl
 	}
 	if previous == nil {
 		return r.Create(ctx, b)
+	}
+	if err := r.reconcileLease(ctx, p, key, t, previous, b); err != nil {
+		return err
 	}
 	if equality.Semantic.DeepEqual(previous, b) {
 		return nil

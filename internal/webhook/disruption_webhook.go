@@ -46,7 +46,7 @@ const DisruptionWebhookPath = "/validate-disruption"
 // The namespaceSelector that excludes kube-system and the controller's own namespace (so that draining the node of
 // the controller Pod cannot deadlock on the webhook) is added in config/default, since the marker cannot express it.
 //
-// +kubebuilder:webhook:path=/validate-disruption,mutating=false,failurePolicy=fail,sideEffects=None,timeoutSeconds=5,groups="",resources=pods/eviction,verbs=create,versions=v1,name=vpoddisruption.workloads.x-k8s.io,admissionReviewVersions=v1
+// +kubebuilder:webhook:path=/validate-disruption,mutating=false,failurePolicy=fail,sideEffects=NoneOnDryRun,timeoutSeconds=5,groups="",resources=pods/eviction,verbs=create,versions=v1,name=vpoddisruption.workloads.x-k8s.io,admissionReviewVersions=v1
 
 // The webhook reads the evicted Pod, its Namespace, and the WorkloadClasses in the Namespace from the manager's cache.
 //

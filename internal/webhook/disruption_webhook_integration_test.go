@@ -160,7 +160,7 @@ var _ = Describe("DisruptionWebhook", func() {
 		Expect(found).NotTo(BeNil())
 		Expect(found.FailurePolicy).To(HaveValue(Equal(admissionregistrationv1.Fail)))
 		Expect(found.TimeoutSeconds).To(HaveValue(BeEquivalentTo(5)))
-		Expect(found.SideEffects).To(HaveValue(Equal(admissionregistrationv1.SideEffectClassNone)))
+		Expect(found.SideEffects).To(HaveValue(Equal(admissionregistrationv1.SideEffectClassNoneOnDryRun)))
 		Expect(found.Rules).To(ConsistOf(SatisfyAll(
 			HaveField("Operations", ConsistOf(admissionregistrationv1.Create)),
 			HaveField("Rule.APIGroups", ConsistOf("")),
