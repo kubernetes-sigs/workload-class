@@ -22,7 +22,9 @@ import (
 	"net/http"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
@@ -30,12 +32,60 @@ import (
 	workloadsv1alpha1 "sigs.k8s.io/workload-class/api/v1alpha1"
 )
 
-const conditionTypeMaintenanceAllowed = "MaintenanceAllowed"
+// DisruptionWebhookPath is the path the DisruptionWebhook is served on. It must match the path in the
+// +kubebuilder:webhook marker below.
+const DisruptionWebhookPath = "/validate-disruption"
+
+// The webhook only receives pods/eviction requests, so a Pod delete that does not go through the Eviction API is
+// never intercepted.
+//
+// Fail closed: a workload budget can be open for an authorized subject or absent
+// entirely. Only the eviction webhook checks who may disrupt which Pods.
+//
+// The namespaceSelector that excludes kube-system and the controller's own namespace (so that draining the node of
+// the controller Pod cannot deadlock on the webhook) is added in config/default, since the marker cannot express it.
+//
+// +kubebuilder:webhook:path=/validate-disruption,mutating=false,failurePolicy=fail,sideEffects=None,timeoutSeconds=5,groups="",resources=pods/eviction,verbs=create,versions=v1,name=vpoddisruption.workloads.x-k8s.io,admissionReviewVersions=v1
+
+// The webhook reads the evicted Pod, its Namespace, and the WorkloadClasses in the Namespace from the manager's cache.
+//
+// +kubebuilder:rbac:groups="",resources=pods;namespaces,verbs=get;list;watch
+// +kubebuilder:rbac:groups=workloads.x-k8s.io,resources=workloadclasses,verbs=get;list;watch
 
 // DisruptionWebhook handles Pod eviction requests.
 type DisruptionWebhook struct {
-	Client  client.Client
-	decoder *admission.Decoder
+	Client client.Client
+}
+
+// SetupDisruptionWebhookWithManager registers the DisruptionWebhook with the manager's webhook server.
+func SetupDisruptionWebhookWithManager(mgr ctrl.Manager) error {
+	// Pre-register informers so the cache syncs at manager startup rather than lazily inside the 5s timeout of the
+	// first pods/eviction request.
+	var synced []func() bool
+	for _, obj := range []client.Object{
+		&corev1.Pod{},
+		&corev1.Namespace{},
+		&workloadsv1alpha1.WorkloadClass{},
+	} {
+		informer, err := mgr.GetCache().GetInformer(context.Background(), obj)
+		if err != nil {
+			return err
+		}
+		synced = append(synced, informer.HasSynced)
+	}
+
+	mgr.GetWebhookServer().Register(DisruptionWebhookPath, &admission.Webhook{
+		Handler: &DisruptionWebhook{Client: mgr.GetClient()},
+	})
+	started := mgr.GetWebhookServer().StartedChecker()
+	return mgr.AddReadyzCheck("disruption-webhook", func(req *http.Request) error {
+		for _, ready := range synced {
+			if !ready() {
+				return fmt.Errorf("eviction admission cache not synced")
+			}
+		}
+		return started(req)
+	})
 }
 
 // Handle handles admission requests for Pod evictions.
@@ -56,8 +106,8 @@ func (v *DisruptionWebhook) Handle(ctx context.Context, req admission.Request) a
 	// 3. Find matching WorkloadClass
 	bestWC, err := v.bestMatchWorkloadClass(ctx, pod)
 	if err != nil {
-		log.Error(err, "failed to get WorkloadClass for Pod", "pod", pod)
-		return admission.Allowed("Failed to get WorkloadClass matches this pod or namespace")
+		log.Error(err, "Failed to resolve WorkloadClass for Pod")
+		return admission.Errored(http.StatusInternalServerError, err)
 	}
 
 	if bestWC == nil {
@@ -68,11 +118,14 @@ func (v *DisruptionWebhook) Handle(ctx context.Context, req admission.Request) a
 	log = log.WithValues("workloadClass", bestWC.Name)
 
 	// 4. Check Guardrail/spec validation (if it fails, we don't enforce constraints)
-	for _, cond := range bestWC.Status.Conditions {
-		if cond.Type == workloadsv1alpha1.ConditionTypeValidated && cond.Status == metav1.ConditionFalse {
-			log.Info("WorkloadClass failed Guardrail validation, ignoring constraints")
-			return admission.Allowed("WorkloadClass failed Guardrail validation")
-		}
+	// Readiness and validation are written in the same status patch. Don't
+	// reuse an earlier generation's Ready or invalid status on a new spec.
+	validated := meta.FindStatusCondition(bestWC.Status.Conditions, workloadsv1alpha1.ConditionTypeValidated)
+	if validated == nil || validated.ObservedGeneration != bestWC.Generation || validated.Status == metav1.ConditionUnknown {
+		return admission.Denied(fmt.Sprintf("Eviction blocked: WorkloadClass %s is awaiting validation", bestWC.Name))
+	}
+	if validated.Status == metav1.ConditionFalse {
+		return admission.Allowed("WorkloadClass failed Guardrail validation")
 	}
 
 	// 5. Request-specific check: Identity-Based Filtering
@@ -94,16 +147,10 @@ func (v *DisruptionWebhook) Handle(ctx context.Context, req admission.Request) a
 		return admission.Allowed("Workload class is overdue for maintenance, bypassing constraints")
 	default:
 		for _, cond := range bestWC.Status.Conditions {
-			if cond.Type == conditionTypeMaintenanceAllowed && cond.Message != "" {
+			if cond.Type == workloadsv1alpha1.ConditionTypeMaintenanceAllowed && cond.Message != "" {
 				return admission.Denied(fmt.Sprintf("Eviction blocked for WorkloadClass %s: %s", bestWC.Name, cond.Message))
 			}
 		}
 		return admission.Denied(fmt.Sprintf("Eviction blocked: WorkloadClass %s is not ready for maintenance", bestWC.Name))
 	}
-}
-
-// InjectDecoder injects the decoder.
-func (v *DisruptionWebhook) InjectDecoder(d *admission.Decoder) error {
-	v.decoder = d
-	return nil
 }
