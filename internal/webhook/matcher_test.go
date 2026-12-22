@@ -23,6 +23,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -36,58 +37,6 @@ const (
 	testLabelKeyB = "labelB"
 	testLabelValB = "valueB"
 )
-
-func TestNamespaceDefaultWorkloadClass(t *testing.T) {
-	now := metav1.Now()
-	wc := &workloadsv1alpha1.WorkloadClass{
-		ObjectMeta: metav1.ObjectMeta{Name: "wc", Namespace: testNamespace},
-		Spec:       workloadsv1alpha1.WorkloadClassSpec{PodSelector: &metav1.LabelSelector{MatchLabels: map[string]string{testLabelKeyA: testLabelValA}}},
-	}
-	wcDeleting := &workloadsv1alpha1.WorkloadClass{
-		ObjectMeta: metav1.ObjectMeta{Name: "wc", Namespace: testNamespace, DeletionTimestamp: &now},
-		Spec:       workloadsv1alpha1.WorkloadClassSpec{PodSelector: &metav1.LabelSelector{MatchLabels: map[string]string{testLabelKeyA: testLabelValA}}},
-	}
-	nsDefault := &corev1.Namespace{
-		ObjectMeta: metav1.ObjectMeta{Name: testNamespace, Labels: map[string]string{workloadsv1alpha1.EnforcedWorkloadClassLabel: "wc"}},
-	}
-	nsNoDefault := &corev1.Namespace{
-		ObjectMeta: metav1.ObjectMeta{Name: testNamespace, Labels: map[string]string{"something-else": "true"}},
-	}
-	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: testNamespace}}
-
-	testCases := []struct {
-		name          string
-		getNSError    error
-		getNSResult   *corev1.Namespace
-		getWCError    error
-		getWCResult   *workloadsv1alpha1.WorkloadClass
-		wantBestMatch *workloadsv1alpha1.WorkloadClass
-		wantEnforced  bool
-	}{
-		{name: "error_getting_namespace", getNSError: fmt.Errorf("error getting Namespace"), wantEnforced: false},
-		{name: "no_default_class_with_namespace", getNSResult: nsNoDefault, wantEnforced: false},
-		{name: "error_getting_wc", getNSResult: nsDefault, getWCError: fmt.Errorf("error getting WorkloadClass"), wantEnforced: true},
-		{name: "terminating_default_wc_is_skipped", getNSResult: nsDefault, getWCResult: wcDeleting, wantEnforced: true},
-		{name: "success_getting_namespace_default", getNSResult: nsDefault, getWCResult: wc, wantBestMatch: wc, wantEnforced: true},
-	}
-
-	ctx := t.Context()
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			v := &DisruptionWebhook{Client: createClient(tc.getNSError, tc.getWCError, nil, nil, tc.getNSResult, tc.getWCResult, nil, nil)}
-			gotWC, gotEnforced := v.namespaceDefaultWorkloadClass(ctx, pod)
-			if gotEnforced != tc.wantEnforced {
-				t.Errorf("namespaceDefaultWorkloadClass() enforced = %v, want %v", gotEnforced, tc.wantEnforced)
-			}
-			if (gotWC != nil) != (tc.wantBestMatch != nil) {
-				t.Fatalf("namespaceDefaultWorkloadClass() = %v, want %v", gotWC, tc.wantBestMatch)
-			}
-			if gotWC != nil && gotWC.Name != tc.wantBestMatch.Name {
-				t.Errorf("namespaceDefaultWorkloadClass() = %v, want %v", gotWC, tc.wantBestMatch)
-			}
-		})
-	}
-}
 
 func TestBestMatchWorkloadClass(t *testing.T) {
 	now := metav1.Now()
@@ -160,7 +109,12 @@ func TestBestMatchWorkloadClass(t *testing.T) {
 		{
 			name:         "enforced_class_missing_overrides_pod_selector_matching",
 			listWCResult: &workloadsv1alpha1.WorkloadClassList{Items: []workloadsv1alpha1.WorkloadClass{wc}},
-			getNSResult:  nsWithDefault, getWCError: fmt.Errorf("not found"), wantBestMatch: nil,
+			getNSResult:  nsWithDefault, getWCError: apierrors.NewNotFound(workloadsv1alpha1.GroupVersion.WithResource("workloadclasses").GroupResource(), wcDefault.Name),
+		},
+		{
+			name:         "deleting_enforced_class_overrides_pod_selector_matching",
+			listWCResult: &workloadsv1alpha1.WorkloadClassList{Items: []workloadsv1alpha1.WorkloadClass{wc}},
+			getNSResult:  nsWithDefault, getWCResult: &wcDeleting,
 		},
 		{
 			name:         "success_no_namespace_default_skips_terminating_wc",
@@ -192,8 +146,8 @@ func TestBestMatchWorkloadClass(t *testing.T) {
 	ctx := t.Context()
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			v := &DisruptionWebhook{Client: createClient(tc.getNSError, tc.getWCError, tc.listWCError, nil, tc.getNSResult, tc.getWCResult, tc.listWCResult, nil)}
-			gotBestMatch, err := v.bestMatchWorkloadClass(ctx, pod)
+			reader := createClient(tc.getNSError, tc.getWCError, tc.listWCError, nil, tc.getNSResult, tc.getWCResult, tc.listWCResult, nil)
+			gotBestMatch, err := bestMatchWorkloadClass(ctx, reader, pod)
 			if (err != nil) != tc.wantErr {
 				t.Fatalf("bestMatchWorkloadClass() error = %v, wantErr %v", err, tc.wantErr)
 			}
@@ -207,13 +161,6 @@ func TestBestMatchWorkloadClass(t *testing.T) {
 				t.Errorf("bestMatchWorkloadClass() = %v, want %v", gotBestMatch, tc.wantBestMatch)
 			}
 		})
-	}
-}
-
-func TestInjectDecoder(t *testing.T) {
-	v := &DisruptionWebhook{}
-	if err := v.InjectDecoder(nil); err != nil {
-		t.Errorf("InjectDecoder() unexpected error: %v", err)
 	}
 }
 
