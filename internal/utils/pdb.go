@@ -25,6 +25,8 @@ import (
 	policyv1 "k8s.io/api/policy/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/apimachinery/pkg/util/validation"
@@ -114,4 +116,43 @@ func SyncPDBWithWorkloadClass(wc *workloadsv1alpha1.WorkloadClass, pdb *policyv1
 		UnhealthyPodEvictionPolicy: &policy,
 	}
 	return nil
+}
+
+// IsManagedPDB reports whether a PDB carries both workload labels and a
+// WorkloadClass controller reference. A matching name is not evidence of
+// ownership. Before writing, callers must still verify the live owner and
+// workload UIDs and the partition identity.
+func IsManagedPDB(pdb *policyv1.PodDisruptionBudget) bool {
+	if pdb == nil || pdb.Labels[ManagedByLabel] != ManagedByValue || pdb.Labels[WorkloadUIDLabel] == "" {
+		return false
+	}
+	owner := metav1.GetControllerOfNoCopy(pdb)
+	if owner == nil || owner.Kind != "WorkloadClass" || owner.Name == "" || owner.UID == "" {
+		return false
+	}
+	gv, err := schema.ParseGroupVersion(owner.APIVersion)
+	return err == nil && gv.Group == workloadsv1alpha1.GroupVersion.Group && gv.Version != ""
+}
+
+// UserPDBSelectors compiles user PDB selectors once for a single namespace.
+// A nil policy/v1 selector matches nothing; an empty selector matches all Pods.
+// The caller checks every replica against the result before partitioning a
+// workload: even one match gives user PDBs precedence for the whole workload.
+func UserPDBSelectors(pdbs []policyv1.PodDisruptionBudget) ([]labels.Selector, error) {
+	selectors := make([]labels.Selector, 0, len(pdbs))
+	for i := range pdbs {
+		pdb := &pdbs[i]
+		if pdb.Namespace != pdbs[0].Namespace {
+			return nil, fmt.Errorf("cannot combine PDB selectors from namespaces %q and %q", pdbs[0].Namespace, pdb.Namespace)
+		}
+		if pdb.Spec.Selector == nil || IsManagedPDB(pdb) {
+			continue
+		}
+		selector, err := metav1.LabelSelectorAsSelector(pdb.Spec.Selector)
+		if err != nil {
+			return nil, fmt.Errorf("invalid selector for PDB %s/%s: %w", pdb.Namespace, pdb.Name, err)
+		}
+		selectors = append(selectors, selector)
+	}
+	return selectors, nil
 }

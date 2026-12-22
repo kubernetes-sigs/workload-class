@@ -24,6 +24,7 @@ import (
 
 	policyv1 "k8s.io/api/policy/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/apimachinery/pkg/util/validation"
@@ -184,6 +185,109 @@ func TestSyncPDBRejectsInvalidInputs(t *testing.T) {
 			}
 			if !reflect.DeepEqual(pdb, &policyv1.PodDisruptionBudget{}) {
 				t.Error("invalid input changed the budget")
+			}
+		})
+	}
+}
+
+func managedPDBForTest() policyv1.PodDisruptionBudget {
+	wc := &workloadsv1alpha1.WorkloadClass{ObjectMeta: metav1.ObjectMeta{Name: "class", Namespace: "ns", UID: "class-uid"}}
+	ref := metav1.NewControllerRef(wc, workloadsv1alpha1.GroupVersion.WithKind("WorkloadClass"))
+	return policyv1.PodDisruptionBudget{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: wc.Namespace, Name: PDBName("Deployment", "frontend", ""),
+			Labels:          map[string]string{ManagedByLabel: ManagedByValue, WorkloadUIDLabel: "deployment-uid"},
+			OwnerReferences: []metav1.OwnerReference{*ref},
+		},
+		Spec: policyv1.PodDisruptionBudgetSpec{Selector: &metav1.LabelSelector{}},
+	}
+}
+
+func TestIsManagedPDB(t *testing.T) {
+	if IsManagedPDB(nil) {
+		t.Error("nil PDB is not managed")
+	}
+	for _, tt := range []struct {
+		name   string
+		change func(*policyv1.PodDisruptionBudget)
+		want   bool
+	}{
+		{"managed", nil, true},
+		{"another version", func(p *policyv1.PodDisruptionBudget) { p.OwnerReferences[0].APIVersion = "workloads.x-k8s.io/v1beta1" }, true},
+		{"labels only", func(p *policyv1.PodDisruptionBudget) { p.OwnerReferences = nil }, false},
+		{"owner only", func(p *policyv1.PodDisruptionBudget) { p.Labels = nil }, false},
+		{"other manager", func(p *policyv1.PodDisruptionBudget) { p.Labels[ManagedByLabel] = "other" }, false},
+		{"no workload UID", func(p *policyv1.PodDisruptionBudget) { delete(p.Labels, WorkloadUIDLabel) }, false},
+		{"not controller", func(p *policyv1.PodDisruptionBudget) { *p.OwnerReferences[0].Controller = false }, false},
+		{"missing owner UID", func(p *policyv1.PodDisruptionBudget) { p.OwnerReferences[0].UID = "" }, false},
+		{"missing owner name", func(p *policyv1.PodDisruptionBudget) { p.OwnerReferences[0].Name = "" }, false},
+		{"other kind", func(p *policyv1.PodDisruptionBudget) { p.OwnerReferences[0].Kind = "Deployment" }, false},
+		{"other group", func(p *policyv1.PodDisruptionBudget) { p.OwnerReferences[0].APIVersion = "example.com/v1" }, false},
+		{"invalid version", func(p *policyv1.PodDisruptionBudget) { p.OwnerReferences[0].APIVersion = "a/b/c" }, false},
+		{"empty version", func(p *policyv1.PodDisruptionBudget) { p.OwnerReferences[0].APIVersion = "workloads.x-k8s.io/" }, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			pdb := managedPDBForTest()
+			if tt.change != nil {
+				tt.change(&pdb)
+			}
+			if got := IsManagedPDB(&pdb); got != tt.want {
+				t.Errorf("IsManagedPDB() = %t, want %t", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestUserPDBSelectors(t *testing.T) {
+	user := func(name string, selector *metav1.LabelSelector) policyv1.PodDisruptionBudget {
+		return policyv1.PodDisruptionBudget{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "ns"},
+			Spec:       policyv1.PodDisruptionBudgetSpec{Selector: selector},
+		}
+	}
+	managed := managedPDBForTest()
+	partial := user(PDBName("Deployment", "frontend", "a1b2c3d4"), &metav1.LabelSelector{
+		MatchLabels:      map[string]string{"app": "frontend"},
+		MatchExpressions: []metav1.LabelSelectorRequirement{{Key: "track", Operator: metav1.LabelSelectorOpIn, Values: []string{"canary"}}},
+	})
+	other := user("other", &metav1.LabelSelector{})
+	other.Namespace = "other"
+	invalid := user("invalid", &metav1.LabelSelector{MatchExpressions: []metav1.LabelSelectorRequirement{{Key: "track", Operator: "Invalid"}}})
+	for _, tt := range []struct {
+		name    string
+		pdbs    []policyv1.PodDisruptionBudget
+		want    int
+		wantErr bool
+	}{
+		{"none", nil, 0, false},
+		{"managed only", []policyv1.PodDisruptionBudget{managed}, 0, false},
+		{"nil selector", []policyv1.PodDisruptionBudget{user("nil", nil)}, 0, false},
+		{"empty selector", []policyv1.PodDisruptionBudget{user("all", &metav1.LabelSelector{})}, 3, false},
+		{"same-name foreign PDB selects one replica", []policyv1.PodDisruptionBudget{managed, partial}, 1, false},
+		{"multiple user PDBs", []policyv1.PodDisruptionBudget{partial, user("db", &metav1.LabelSelector{MatchLabels: map[string]string{"app": "db"}})}, 2, false},
+		{"mixed namespaces", []policyv1.PodDisruptionBudget{partial, other}, 0, true},
+		{"invalid selector", []policyv1.PodDisruptionBudget{partial, invalid}, 0, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			selectors, err := UserPDBSelectors(tt.pdbs)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("UserPDBSelectors() error = %v, wantErr %t", err, tt.wantErr)
+			}
+			matched := 0
+			for _, pod := range []labels.Set{
+				{"app": "frontend", "track": "canary"},
+				{"app": "frontend", "track": "stable"},
+				{"app": "db", "track": "canary"},
+			} {
+				for _, selector := range selectors {
+					if selector.Matches(pod) {
+						matched++
+						break
+					}
+				}
+			}
+			if matched != tt.want {
+				t.Errorf("user selectors matched %d Pods, want %d", matched, tt.want)
 			}
 		})
 	}
