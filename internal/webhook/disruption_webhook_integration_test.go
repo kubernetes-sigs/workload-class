@@ -33,6 +33,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	workloadsv1alpha1 "sigs.k8s.io/workload-class/api/v1alpha1"
+	"sigs.k8s.io/workload-class/internal/utils"
 )
 
 const (
@@ -43,7 +44,7 @@ const (
 	maintenanceDenied = "the current time is outside of every allowed disruption window"
 )
 
-// Evictions in these specs are dry runs: the API server still calls the webhook (sideEffects=None), but never
+// By default, evictions are dry runs. The API server calls the webhook but never
 // deletes the Pod, so a Pod can be evicted repeatedly as the WorkloadClass status changes.
 var _ = Describe("DisruptionWebhook", func() {
 	var namespace string
@@ -257,6 +258,44 @@ var _ = Describe("DisruptionWebhook", func() {
 		expectAllowed(impersonating("system:serviceaccount:"+namespace+":"+autoscalerSAName), pod)
 		expectDenied(impersonating("someone-else"), pod, maintenanceDenied)
 		expectDenied(impersonating("system:serviceaccount:other:"+autoscalerSAName), pod, maintenanceDenied)
+	})
+
+	It("requests a lease only on a real eviction and returns a retryable admission error", func() {
+		holder := workloadsv1alpha1.Subject{Kind: "User", Name: autoscalerUser}
+		other := workloadsv1alpha1.Subject{Kind: "User", Name: "other"}
+		wc := newWorkloadClass("web", metav1.ConditionTrue, workloadsv1alpha1.ReadinessNotReady, maintenanceDenied, holder, other)
+		pod := newPod("web-1", map[string]string{"app": evictionApp})
+		pdb := &policyv1.PodDisruptionBudget{ObjectMeta: metav1.ObjectMeta{
+			Namespace: namespace, Name: utils.PDBName("Deployment", "web", ""),
+			Annotations:     map[string]string{utils.WorkloadKindAnnotation: "Deployment", utils.WorkloadNameAnnotation: "web"},
+			OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(wc, workloadsv1alpha1.GroupVersion.WithKind("WorkloadClass"))},
+		}}
+		Expect(utils.SyncPDBWithWorkloadClass(wc, pdb, wc.Spec.PodSelector, "workload-uid")).To(Succeed())
+		Expect(k8sClient.Create(ctx, pdb)).To(Succeed())
+		waitForCached(pdb)
+		expectDenied(k8sClient, pod, maintenanceDenied)
+
+		before := leaseRequests.Load()
+		c := impersonating(holder.Name)
+		// Without a Pod controller in envtest, the API server may skip
+		// the PDB check on this pending Pod. Either way, no hint is sent.
+		if err := evict(c, pod); err != nil {
+			Expect(apierrors.IsTooManyRequests(err)).To(BeTrue(), "eviction error: %v", err)
+			Expect(err.Error()).NotTo(ContainSubstring(webhookName))
+		}
+		Expect(leaseRequests.Load()).To(Equal(before))
+		eviction := &policyv1.Eviction{ObjectMeta: metav1.ObjectMeta{Name: pod.Name, Namespace: namespace}}
+		err := c.SubResource("eviction").Create(ctx, pod, eviction)
+		Expect(apierrors.IsTooManyRequests(err)).To(BeTrue(), "eviction error: %v", err)
+		Expect(err.Error()).To(ContainSubstring(webhookName))
+		Expect(leaseRequests.Load()).To(Equal(before + 1))
+
+		By("recognizing the controller's grant and rejecting another allowed subject")
+		Expect(utils.SetPDBLease(pdb, holder, time.Now().Add(time.Minute))).To(Succeed())
+		Expect(k8sClient.Update(ctx, pdb)).To(Succeed())
+		waitForCached(pdb)
+		expectDenied(impersonating(other.Name), pod, "held by User "+holder.Name)
+		Expect(leaseRequests.Load()).To(Equal(before + 1))
 	})
 
 	It("applies the Namespace's enforced WorkloadClass to every Pod", func() {

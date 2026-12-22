@@ -22,6 +22,7 @@ import (
 	"net/http"
 
 	corev1 "k8s.io/api/core/v1"
+	policyv1 "k8s.io/api/policy/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -52,21 +53,35 @@ const DisruptionWebhookPath = "/validate-disruption"
 // +kubebuilder:rbac:groups="",resources=pods;namespaces,verbs=get;list;watch
 // +kubebuilder:rbac:groups=workloads.x-k8s.io,resources=workloadclasses,verbs=get;list;watch
 
+// LeaseRequester sends an asynchronous hint to the controller, not a grant.
+// It must not block admission while waiting for the controller to reconcile.
+type LeaseRequester func(*corev1.Pod, *policyv1.PodDisruptionBudget, workloadsv1alpha1.Subject)
+
 // DisruptionWebhook handles Pod eviction requests.
 type DisruptionWebhook struct {
 	Client client.Client
+	// RequestLease enables managed PDB bypass leases when non-nil.
+	RequestLease LeaseRequester
+	liveReader   client.Reader
 }
 
 // SetupDisruptionWebhookWithManager registers the DisruptionWebhook with the manager's webhook server.
 func SetupDisruptionWebhookWithManager(mgr ctrl.Manager) error {
+	return SetupDisruptionWebhookWithLeaseRequester(mgr, nil)
+}
+
+// SetupDisruptionWebhookWithLeaseRequester also watches managed budgets when lease requests are enabled.
+func SetupDisruptionWebhookWithLeaseRequester(mgr ctrl.Manager, requestLease LeaseRequester) error {
+	handler := &DisruptionWebhook{Client: mgr.GetClient(), RequestLease: requestLease}
+	objects := []client.Object{&corev1.Pod{}, &corev1.Namespace{}, &workloadsv1alpha1.WorkloadClass{}}
+	if requestLease != nil {
+		handler.liveReader = mgr.GetAPIReader()
+		objects = append(objects, &policyv1.PodDisruptionBudget{})
+	}
 	// Pre-register informers so the cache syncs at manager startup rather than lazily inside the 5s timeout of the
 	// first pods/eviction request.
-	var synced []func() bool
-	for _, obj := range []client.Object{
-		&corev1.Pod{},
-		&corev1.Namespace{},
-		&workloadsv1alpha1.WorkloadClass{},
-	} {
+	synced := make([]func() bool, 0, len(objects))
+	for _, obj := range objects {
 		informer, err := mgr.GetCache().GetInformer(context.Background(), obj)
 		if err != nil {
 			return err
@@ -75,7 +90,7 @@ func SetupDisruptionWebhookWithManager(mgr ctrl.Manager) error {
 	}
 
 	mgr.GetWebhookServer().Register(DisruptionWebhookPath, &admission.Webhook{
-		Handler: &DisruptionWebhook{Client: mgr.GetClient()},
+		Handler: handler,
 	})
 	started := mgr.GetWebhookServer().StartedChecker()
 	return mgr.AddReadyzCheck("disruption-webhook", func(req *http.Request) error {
@@ -135,6 +150,9 @@ func (v *DisruptionWebhook) Handle(ctx context.Context, req admission.Request) a
 			log.Error(err, "Failed to check if UserInfo matches allowed Subject", "subject", allowedSubject)
 		}
 		if allowed {
+			if v.RequestLease != nil {
+				return v.admitAuthorizedEviction(ctx, req, pod, bestWC, allowedSubject)
+			}
 			return admission.Allowed(fmt.Sprintf("Disruption allowed for authorized user: %s", allowedSubject))
 		}
 	}
