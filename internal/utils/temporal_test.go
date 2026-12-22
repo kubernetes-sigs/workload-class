@@ -275,3 +275,86 @@ func TestIsTimeInWindows(t *testing.T) {
 		})
 	}
 }
+
+func TestIsTimeInWindowsNextChange(t *testing.T) {
+	weekend := []workloadsv1alpha1.DisruptionWindow{{DaysOfWeek: []string{"Saturday", "Sunday"}, StartTime: "02:00", EndTime: "04:00"}}
+	daily := []workloadsv1alpha1.DisruptionWindow{{StartTime: "02:00", EndTime: "04:00"}}
+
+	tests := []struct {
+		name     string
+		now      time.Time
+		windows  []workloadsv1alpha1.DisruptionWindow
+		wantIn   bool
+		wantWait time.Duration
+	}{
+		{
+			name:     "next window is later today",
+			now:      time.Date(2026, 4, 25, 1, 0, 0, 0, time.UTC), // Saturday 01:00
+			windows:  weekend,
+			wantWait: time.Hour,
+		},
+		{
+			name:     "next window is on a later day of the week",
+			now:      time.Date(2026, 4, 24, 12, 0, 0, 0, time.UTC), // Friday 12:00
+			windows:  weekend,
+			wantWait: 14 * time.Hour,
+		},
+		{
+			name:     "daily window already closed today opens tomorrow",
+			now:      time.Date(2026, 4, 20, 5, 0, 0, 0, time.UTC), // Monday 05:00
+			windows:  daily,
+			wantWait: 21 * time.Hour,
+		},
+		{
+			name:     "after the last window of the week, the next one is next week",
+			now:      time.Date(2026, 4, 26, 5, 0, 0, 0, time.UTC), // Sunday 05:00
+			windows:  weekend,
+			wantWait: 6*24*time.Hour - 3*time.Hour,
+		},
+		{
+			name: "next window in another time zone",
+			now:  time.Date(2026, 4, 24, 12, 0, 0, 0, time.UTC), // Friday 12:00 UTC == Friday 20:00 Manila
+			windows: []workloadsv1alpha1.DisruptionWindow{
+				{DaysOfWeek: []string{"Saturday"}, StartTime: "02:00", EndTime: "04:00", TimeZone: "Asia/Manila"},
+			},
+			wantWait: 6 * time.Hour,
+		},
+		{
+			name:     "the start time is inside the window",
+			now:      time.Date(2026, 4, 25, 2, 0, 0, 0, time.UTC), // Saturday 02:00
+			windows:  weekend,
+			wantIn:   true,
+			wantWait: 2 * time.Hour,
+		},
+		{
+			name:     "the start time of a window that wraps around midnight is inside the window",
+			now:      time.Date(2026, 4, 20, 22, 0, 0, 0, time.UTC), // Monday 22:00
+			windows:  []workloadsv1alpha1.DisruptionWindow{{DaysOfWeek: []string{"Monday"}, StartTime: "22:00", EndTime: "04:00"}},
+			wantIn:   true,
+			wantWait: 6 * time.Hour,
+		},
+		{
+			name:     "the end time is outside the window",
+			now:      time.Date(2026, 4, 25, 4, 0, 0, 0, time.UTC), // Saturday 04:00
+			windows:  weekend,
+			wantWait: 22 * time.Hour,
+		},
+		{
+			// A window whose start and end times are equal covers its whole day, so it opens at midnight.
+			name:     "a whole-day window opens at midnight, not at its start time",
+			now:      time.Date(2026, 4, 24, 12, 0, 0, 0, time.UTC), // Friday 12:00
+			windows:  []workloadsv1alpha1.DisruptionWindow{{DaysOfWeek: []string{"Saturday"}, StartTime: "12:00", EndTime: "12:00"}},
+			wantWait: 12 * time.Hour,
+		},
+	}
+
+	ctx := t.Context()
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			gotIn, gotWait := IsTimeInWindows(ctx, tt.now, tt.windows)
+			if gotIn != tt.wantIn || gotWait != tt.wantWait {
+				t.Errorf("IsTimeInWindows() = (%v, %v), want (%v, %v)", gotIn, gotWait, tt.wantIn, tt.wantWait)
+			}
+		})
+	}
+}

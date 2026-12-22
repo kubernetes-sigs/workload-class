@@ -67,8 +67,10 @@ func isLocalTimeZone(timeZone string) bool {
 	return timeZone == "Local" || timeZone == "local"
 }
 
-// IsTimeInWindows checks if the given time is within any of the defined disruption windows.
-// Returns true if in window, and the duration until the next state change (window opens or closes).
+// IsTimeInWindows checks if the given time is within any of the defined disruption windows. Windows include their
+// start time and exclude their end time.
+// Returns true if in window, and the duration until the next state change (window opens or closes). When outside
+// every window, the duration is the time until the next window actually opens, which may be on a later day.
 func IsTimeInWindows(ctx context.Context, nowUTC time.Time, windows []workloadsv1alpha1.DisruptionWindow) (bool, time.Duration) {
 	log := logf.FromContext(ctx)
 	if len(windows) == 0 {
@@ -99,7 +101,56 @@ func IsTimeInWindows(ctx context.Context, nowUTC time.Time, windows []workloadsv
 		minWait = min(minWait, waitForCurrentWindow)
 	}
 
+	if !inWindow {
+		// The per-window evaluation above only looks at today's (and yesterday's) occurrence, so scan forward for
+		// the actual next opening.
+		if next, ok := nextWindowOpening(nowUTC, windows); ok {
+			minWait = next
+		}
+	}
+
 	return inWindow, minWait
+}
+
+// nextWindowOpening returns the time until the earliest start of any disruption window that is strictly after nowUTC,
+// scanning each window's local days for up to a week ahead (a window opens at least once a week). It reports false if
+// no valid window opens.
+func nextWindowOpening(nowUTC time.Time, windows []workloadsv1alpha1.DisruptionWindow) (time.Duration, bool) {
+	var next time.Time
+	for _, w := range windows {
+		_, _, timeZone, err := windowInfo(nowUTC, w)
+		if err != nil {
+			continue
+		}
+		start, err := time.Parse("15:04", w.StartTime)
+		if err != nil {
+			continue
+		}
+		// A window whose start and end times are equal covers its whole local day (see evaluateSameDayWindow), so it
+		// opens at midnight rather than at its start time.
+		openHour, openMinute := start.Hour(), start.Minute()
+		if end, err := time.Parse("15:04", w.EndTime); err == nil && end.Equal(start) {
+			openHour, openMinute = 0, 0
+		}
+		localNow := nowUTC.In(timeZone)
+		for days := 0; days <= 7; days++ {
+			day := localNow.AddDate(0, 0, days)
+			if len(w.DaysOfWeek) > 0 && !slices.Contains(w.DaysOfWeek, day.Weekday().String()) {
+				continue
+			}
+			opening := time.Date(day.Year(), day.Month(), day.Day(), openHour, openMinute, 0, 0, timeZone)
+			if opening.After(nowUTC) {
+				if next.IsZero() || opening.Before(next) {
+					next = opening
+				}
+				break
+			}
+		}
+	}
+	if next.IsZero() {
+		return 0, false
+	}
+	return next.Sub(nowUTC), true
 }
 
 // windowInfo calculates the DisruptionWindow's start and end times in UTC for the current local day.
@@ -168,7 +219,7 @@ func evaluateCrossMidnightWindow(start, end, now time.Time, todayActive, yesterd
 	// DaysOfWeek refers to the window's start day in its local timezone:
 	// - [start, 24:00) is active when today is in DaysOfWeek.
 	// - [00:00, end) is the spillover from yesterday night's window, so it is active when yesterday was in DaysOfWeek.
-	if todayActive && now.After(start) {
+	if todayActive && !now.Before(start) {
 		return true, end.Add(24 * time.Hour).Sub(now)
 	}
 	if yesterdayActive && now.Before(end) {
@@ -184,10 +235,10 @@ func evaluateCrossMidnightWindow(start, end, now time.Time, todayActive, yesterd
 func evaluateSameDayWindow(start, end, now time.Time) (bool, time.Duration) {
 	minWait := 24 * 7 * time.Hour
 
-	strictlyBetween := now.After(start) && now.Before(end)
+	inWindow := !now.Before(start) && now.Before(end)
 	startEqualsEnd := start.Compare(end) == 0
 
-	if strictlyBetween || startEqualsEnd {
+	if inWindow || startEqualsEnd {
 		return true, end.Sub(now)
 	}
 	if now.Before(start) {
