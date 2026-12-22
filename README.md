@@ -46,12 +46,23 @@ Ungrouped bare Pods and unsupported owners get no managed PDB. The controller al
 | Class state | Managed PDB `minAvailable` |
 | --- | --- |
 | Validated with guardrails; `status.maintenanceReadiness` is `Ready` or `Overdue` | `0` (open) |
-| Validated with guardrails; readiness is `NotReady`, `Unknown` or unset | `2147483647` (closed to healthy Pod evictions) |
+| Validated with guardrails; `NotReady` with an active bypass lease | `0` (the webhook checks the holder) |
+| Validated with guardrails; `NotReady` without a lease, `Unknown` or unset | `2147483647` (closed to healthy Pod evictions) |
 | Validation failed or no `WorkloadClassGuardrail` exists | Open existing budgets; create none |
 
-**Both admission and the PDB must permit eviction.** Managed budgets allow running, unready Pods to drain (`unhealthyPodEvictionPolicy: AlwaysAllow`). The webhook skips classes with `Validated=False`, but `NoGuardrails` alone does not disable it. `allowedDisruptionsOutsideOfWindow` exempts a subject from the webhook policy, not a closed PDB. Temporary bypass leases, disruption planning and migration-specific exceptions are not implemented.
+**Both admission and the PDB must permit eviction.** Managed budgets allow running, unready Pods to drain (`unhealthyPodEvictionPolicy: AlwaysAllow`). The webhook skips classes with `Validated=False`, but `NoGuardrails` alone does not disable it.
 
 The webhook checks `pods/eviction`, not direct Pod deletes. It excludes `kube-system` and the controller namespace (`workload-class-system` by default). Elsewhere it fails closed: a webhook outage can block drains even for Pods without a class. A successful lookup with no matching class allows eviction through the webhook; a lookup error does not.
+
+### Evicting outside a maintenance window
+
+A `User`, `Group` or namespaced `ServiceAccount` listed in `spec.disruptionPolicy.allowedDisruptionsOutsideOfWindow` can request a temporary **bypass lease** for a managed PDB. The class must have passed guardrail validation and be `NotReady`. A lease covers all replicas selected by **that PDB**, not other partitions or workloads. Without a managed PDB, the webhook can still allow an exempt subject, but a user PDB always applies.
+
+1. **Request an eviction.** With no active lease, the first real request returns HTTP **429** from admission, not from the PDB check. No Pod is evicted. The webhook sends a best-effort `PDBLeaseRequested` Event on the Pod (`events.k8s.io/v1`, reporter `workloads.x-k8s.io/eviction`). The Event references a specific PDB revision and expires as a request after 30 seconds. It is not a grant.
+2. **Retry with backoff.** The leader rechecks the Pod, class, allowed subject and PDB before opening the budget and recording the holder and expiry in one update. Only callers matching the holder (including members of a holder group) can use it. A competing allowed subject gets **403** with the holder and expiry. The API server can still return **429** until PDB status catches up.
+3. **Check expiry.** The lease lasts for the largest `terminationGracePeriodSeconds` across active Pods in the workload. An unset value counts as 30 seconds; if all values are zero, the lease also lasts 30 seconds. Retries do not extend it. On expiry or loss of eligibility the controller clears the lease and restores the current policy.
+
+Inspect the PDB annotations `workloads.x-k8s.io/bypass-owner` (JSON subject) and `workloads.x-k8s.io/bypass-expiration` (RFC 3339 timestamp). Dry-run evictions never request or renew leases. A planner such as Cluster Autoscaler may skip closed PDBs without attempting a real eviction, so listing it as an allowed subject does not guarantee a drain. There is no migration-specific integration.
 
 ### Ownership and cleanup
 
@@ -76,7 +87,9 @@ kubectl get -n sample workloadclass critical-batch -o yaml
 
 Apply the updated CRDs, webhook configuration and RBAC together. Custom roles need read access to Pods, namespaces, Deployments, ReplicaSets, StatefulSets, DaemonSets and Jobs, plus read and write access to PDBs. No Pod patch permission is required. If upgrading from an experimental controller, inspect old budget selectors and ownership before enabling managed budgets. Check controller references and the `workloads.x-k8s.io/workload-uid` label rather than relying on names.
 
-Before uninstalling, retire the classes and verify their managed budgets are gone. Keeping classes without a running controller can leave closed budgets blocking drains. Remove the eviction webhook registration before stopping its server.
+Leasing requires the standard installation's fail-closed webhook and `POD_NAMESPACE` from the Downward API (`metadata.namespace`). It is disabled in `kube-system` and the controller namespace. The manager needs `create`, `patch`, `list` and `watch` on `events.k8s.io` Events. Do not change the webhook to fail open: the PDB itself cannot distinguish the holder from other callers.
+
+Before disabling webhooks or uninstalling, stop new bypass requests, retire the classes and verify their managed budgets are gone while the controller is still running. Then remove the webhook registration before stopping its server. Setting `ENABLE_WEBHOOKS=false` also stops managed budget reconciliation; it does not clean up existing budgets. A stranded closed budget can block drains, and a stranded open budget loses its holder check.
 
 ## Community, discussion, contribution, and support
 
