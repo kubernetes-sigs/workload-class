@@ -22,11 +22,14 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"strings"
 	"testing"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
+	workloadsv1alpha1 "sigs.k8s.io/workload-class/api/v1alpha1"
 	"sigs.k8s.io/workload-class/test/utils"
 )
 
@@ -57,20 +60,70 @@ func TestE2E(t *testing.T) {
 }
 
 var _ = BeforeSuite(func() {
+	By("checking kubectl targets the isolated Kind cluster before modifying it")
+	cluster := os.Getenv("KIND_CLUSTER")
+	if cluster == "" {
+		cluster = "kind"
+	}
+	current, err := utils.Run(exec.Command("kubectl", "config", "current-context"))
+	Expect(err).NotTo(HaveOccurred())
+	Expect(strings.TrimSpace(current)).To(Equal("kind-" + cluster))
+
 	By("building the manager image")
 	cmd := exec.Command("make", "docker-build", fmt.Sprintf("IMG=%s", managerImage))
-	_, err := utils.Run(cmd)
+	_, err = utils.Run(cmd)
 	ExpectWithOffset(1, err).NotTo(HaveOccurred(), "Failed to build the manager image")
 
 	By("loading the manager image on Kind")
 	err = utils.LoadImageToKindClusterWithName(managerImage)
 	ExpectWithOffset(1, err).NotTo(HaveOccurred(), "Failed to load the manager image into Kind")
 
+	DeferCleanup(teardownCertManager)
 	setupCertManager()
-})
 
-var _ = AfterSuite(func() {
-	teardownCertManager()
+	By("creating the manager namespace")
+	_, err = utils.Run(exec.Command("kubectl", "create", "ns", namespace))
+	Expect(err).NotTo(HaveOccurred(), "Failed to create the manager namespace")
+	DeferCleanup(func() {
+		By("undeploying the controller manager")
+		_, _ = utils.Run(exec.Command("make", "undeploy"))
+
+		By("uninstalling CRDs")
+		_, _ = utils.Run(exec.Command("make", "uninstall"))
+
+		By("removing the manager namespace")
+		_, _ = utils.Run(exec.Command("kubectl", "delete", "ns", namespace, "--ignore-not-found"))
+	})
+
+	By("labeling the manager namespace to enforce the restricted security policy")
+	_, err = utils.Run(exec.Command("kubectl", "label", "--overwrite", "ns", namespace,
+		"pod-security.kubernetes.io/enforce=restricted"))
+	Expect(err).NotTo(HaveOccurred(), "Failed to label the manager namespace")
+
+	By("installing CRDs")
+	_, err = utils.Run(exec.Command("make", "install"))
+	Expect(err).NotTo(HaveOccurred(), "Failed to install CRDs")
+
+	By("deploying the controller manager")
+	_, err = utils.Run(exec.Command("make", "deploy", fmt.Sprintf("IMG=%s", managerImage)))
+	Expect(err).NotTo(HaveOccurred(), "Failed to deploy the controller manager")
+
+	By("waiting for the controller manager pods to be running")
+	Eventually(func(g Gomega) {
+		out, err := utils.Run(exec.Command("kubectl", "get", "pods", "-n", namespace,
+			"-l", "control-plane=controller-manager",
+			"-o", "jsonpath={.items[*].status.phase}"))
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(strings.Fields(out)).To(HaveEach("Running"))
+	}, 5*time.Minute, pollInterval).Should(Succeed())
+
+	By("waiting for the WorkloadClassGuardrail webhook to serve requests")
+	Eventually(func() error {
+		_, err := apply(newGuardrail("wc-e2e-webhook-probe",
+			workloadsv1alpha1.Disruption{MaxNonDisruptionDurationDays: 365}))
+		return err
+	}, pollTimeout, 5*time.Second).Should(Succeed())
+	deleteTestGuardrails()
 })
 
 // setupCertManager installs cert-manager if needed for the webhook.
