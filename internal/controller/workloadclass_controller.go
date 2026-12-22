@@ -70,6 +70,8 @@ const (
 
 // WorkloadClassReconciler reconciles a WorkloadClass object
 type WorkloadClassReconciler struct {
+	// EnableWorkloadPDBs registers the namespace-scoped PDB controller.
+	EnableWorkloadPDBs bool
 	client.Client
 	Scheme *runtime.Scheme
 
@@ -136,7 +138,7 @@ func (r *WorkloadClassReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	if !equality.Semantic.DeepEqual(&base.Status, &wc.Status) {
 		log.Info("Updating WorkloadClass status",
 			"validated", cond.Reason, "podSelectorOverlap", overlap.Status, "maintenanceReadiness", readiness.readiness, "maintenanceAllowed", readiness.reason)
-		if err := r.Status().Patch(ctx, wc, client.MergeFrom(base)); err != nil {
+		if err := r.Status().Patch(ctx, wc, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{})); err != nil {
 			return ctrl.Result{}, err
 		}
 	}
@@ -726,6 +728,11 @@ func pluralize(n int, singular, plural string) string {
 
 // SetupWithManager sets up the controller with the Manager.
 func (r *WorkloadClassReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	if r.EnableWorkloadPDBs {
+		if err := r.setupBudgets(mgr); err != nil {
+			return err
+		}
+	}
 	return ctrl.NewControllerManagedBy(mgr).
 		For(
 			&workloadsv1alpha1.WorkloadClass{},

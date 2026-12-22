@@ -14,6 +14,36 @@ rules:
   - list
   - watch
 - apiGroups:
+  - apps
+  resources:
+  - daemonsets
+  - deployments
+  - replicasets
+  - statefulsets
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - batch
+  resources:
+  - jobs
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - policy
+  resources:
+  - poddisruptionbudgets
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - update
+  - watch
+- apiGroups:
   - workloads.x-k8s.io
   resources:
   - workloadclasses
@@ -21,6 +51,13 @@ rules:
   - get
   - list
   - watch
+- apiGroups:
+  - workloads.x-k8s.io
+  resources:
+  - workloadclasses/finalizers
+  - workloadclassguardrails/finalizers
+  verbs:
+  - update
 - apiGroups:
   - workloads.x-k8s.io
   resources:
@@ -42,9 +79,3 @@ rules:
   - patch
   - update
   - watch
-- apiGroups:
-  - workloads.x-k8s.io
-  resources:
-  - workloadclassguardrails/finalizers
-  verbs:
-  - update
