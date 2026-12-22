@@ -75,7 +75,7 @@ func FilterMatchingGuardrails(
 //   - MaxAllowedWindows: minimum positive limit.
 //   - MaxNonDisruptionDurationDays: minimum positive limit.
 //   - EnforcedDisruptionTimeoutSeconds: minimum positive limit.
-//   - EmergencyOverride: true if any merged guardrail sets emergencyOverride.
+//   - EmergencyOverride: true if any merged cluster-wide guardrail sets emergencyOverride.
 //   - Contacts: deduplicated, sorted non-empty spec.contact values.
 func MergeGuardrails(guardrails []workloadsv1alpha1.WorkloadClassGuardrail) MergedGuardrail {
 	if len(guardrails) == 0 {
