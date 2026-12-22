@@ -381,3 +381,16 @@ func TestBudgetLeaseClosesDuringEmptyGrace(t *testing.T) {
 	g.Expect(current.UID).To(Equal(opened.UID))
 	expectUnleasedBudget(t, current, math.MaxInt32)
 }
+
+func TestBudgetLeaseExpiresWithPendingSibling(t *testing.T) {
+	g := NewWithT(t)
+	f := newBudgetLeaseFixture(t)
+	g.Expect(f.Create(t.Context(), f.hint(t, "request", f.requester))).To(Succeed())
+	f.reconcileLease(t)
+	f.clock.Step(10 * time.Second)
+	g.Expect(f.Create(t.Context(), &api.WorkloadClass{ObjectMeta: metav1.ObjectMeta{Name: "new-class", Namespace: f.set.Namespace, UID: "pending"}})).To(Succeed())
+	g.Expect(f.reconcileLease(t)).To(Equal(20 * time.Second))
+	f.clock.Step(20 * time.Second)
+	f.reconcileLease(t)
+	expectUnleasedBudget(t, f.budget(t), math.MaxInt32)
+}

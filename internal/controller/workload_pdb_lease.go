@@ -20,6 +20,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 	"time"
@@ -28,10 +29,13 @@ import (
 	eventsv1 "k8s.io/api/events/v1"
 	policyv1 "k8s.io/api/policy/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/tools/events"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	api "sigs.k8s.io/workload-class/api/v1alpha1"
@@ -134,9 +138,11 @@ func (r *WorkloadClassReconciler) reconcileLease(ctx context.Context, p *budgetP
 		if err != nil || !ok {
 			return err
 		}
-		lease = utils.PDBLease{Owner: owner, Expiration: now.Add(leaseDuration(p.grace[key.workloadID]))}
+		lease = utils.PDBLease{Owner: owner, Expiration: r.now().Add(leaseDuration(p.grace[key.workloadID]))}
 	}
-	p.leaseDelay = minPositiveDuration(p.leaseDelay, lease.Expiration.Sub(now))
+	if p.leaseDeadline.IsZero() || lease.Expiration.Before(p.leaseDeadline) {
+		p.leaseDeadline = lease.Expiration
+	}
 	return utils.SetPDBLease(b, lease.Owner, lease.Expiration)
 }
 
@@ -186,5 +192,49 @@ func (r *WorkloadClassReconciler) confirmRequest(ctx context.Context, e *eventsv
 	if err := r.APIReader.Get(ctx, client.ObjectKey{Namespace: wc.Namespace, Name: e.Regarding.Name}, pod); err != nil {
 		return false, client.IgnoreNotFound(err)
 	}
-	return pod.UID == e.Regarding.UID && pod.ResourceVersion == e.Regarding.ResourceVersion && pod.DeletionTimestamp.IsZero() && !isPodTerminal(pod), nil
+	return r.now().Sub(e.EventTime.Time) < requestLifetime && pod.UID == e.Regarding.UID && pod.ResourceVersion == e.Regarding.ResourceVersion && pod.DeletionTimestamp.IsZero() && !isPodTerminal(pod), nil
+}
+
+// A single new or edited class can block namespace planning while its
+// validation catches up. Existing grants still have an independent deadline.
+func (r *WorkloadClassReconciler) expireWhilePending(ctx context.Context, classes []api.WorkloadClass, budgets []policyv1.PodDisruptionBudget) (ctrl.Result, error) {
+	owners := make(map[types.UID]*api.WorkloadClass, len(classes))
+	for i := range classes {
+		owners[classes[i].UID] = &classes[i]
+	}
+	var next time.Time
+	for i := range budgets {
+		b := &budgets[i]
+		if !utils.IsManagedPDB(b) || !b.DeletionTimestamp.IsZero() || (b.Annotations[utils.BypassOwnerAnnotation] == "" && b.Annotations[utils.BypassExpirationAnnotation] == "") {
+			continue
+		}
+		wc := owners[metav1.GetControllerOfNoCopy(b).UID]
+		lease, active := utils.ActivePDBLease(b, r.now())
+		if active && r.leasesEnabled(b.Namespace) && utils.LeaseEligible(wc, lease.Owner) {
+			if next.IsZero() || lease.Expiration.Before(next) {
+				next = lease.Expiration
+			}
+			continue
+		}
+		utils.ClearPDBLease(b)
+		// When the owner's status is stale, don't reopen using the old policy.
+		minimum := intstr.FromInt32(math.MaxInt32)
+		b.Spec.MinAvailable = &minimum
+		b.Spec.MaxUnavailable = nil
+		if wc != nil {
+			c := meta.FindStatusCondition(wc.Status.Conditions, api.ConditionTypeValidated)
+			if c != nil && c.ObservedGeneration == wc.Generation {
+				if err := utils.SyncPDBWithWorkloadClass(wc, b, b.Spec.Selector, types.UID(b.Labels[utils.WorkloadUIDLabel])); err != nil {
+					return ctrl.Result{}, err
+				}
+			}
+		}
+		if err := r.Update(ctx, b); err != nil {
+			return ctrl.Result{}, err
+		}
+	}
+	if next.IsZero() {
+		return ctrl.Result{}, nil
+	}
+	return ctrl.Result{RequeueAfter: max(time.Nanosecond, next.Sub(r.now()))}, nil
 }
