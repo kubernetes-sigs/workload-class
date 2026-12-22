@@ -2086,8 +2086,12 @@ func TestWorkloadClassesSelectingPod(t *testing.T) {
 func TestStripPodForReadiness(t *testing.T) {
 	now := metav1.Now()
 	pod := testPod("pod", map[string]string{"app": "nginx"}, now.Time)
+	controller := true
+	grace := int64(73)
+	pod.UID = "pod-uid"
+	pod.OwnerReferences = []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "ReplicaSet", Name: "web-rs", UID: "rs-uid", Controller: &controller}}
 	pod.ManagedFields = []metav1.ManagedFieldsEntry{{Manager: "kubectl"}}
-	pod.Spec = corev1.PodSpec{NodeName: "node-1", Containers: []corev1.Container{{Name: "app", Image: "busybox"}}}
+	pod.Spec = corev1.PodSpec{TerminationGracePeriodSeconds: &grace, NodeName: "node-1", Containers: []corev1.Container{{Name: "app", Image: "busybox"}}}
 	pod.Status = corev1.PodStatus{Phase: corev1.PodRunning, StartTime: &now, PodIP: "10.0.0.1"}
 
 	obj, err := StripPodForReadiness(pod)
@@ -2097,6 +2101,10 @@ func TestStripPodForReadiness(t *testing.T) {
 	got, ok := obj.(*corev1.Pod)
 	if !ok {
 		t.Fatalf("StripPodForReadiness() returned %T, want *corev1.Pod", obj)
+	}
+	if ref := metav1.GetControllerOf(got); ref == nil || ref.UID != "rs-uid" || got.UID != "pod-uid" ||
+		got.Spec.TerminationGracePeriodSeconds == nil || *got.Spec.TerminationGracePeriodSeconds != grace {
+		t.Fatal("cache must retain workload identity and termination grace period")
 	}
 	if got.ManagedFields != nil || got.Spec.NodeName != "" || got.Spec.Containers != nil || got.Status.PodIP != "" {
 		t.Errorf("StripPodForReadiness() kept fields that the controller does not read: %+v", got)

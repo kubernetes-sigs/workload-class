@@ -721,14 +721,14 @@ func (r *WorkloadClassReconciler) SetupWithManager(mgr ctrl.Manager) error {
 
 // StripPodForReadiness is a cache transform that drops the parts of a Pod that the WorkloadClass controller does not
 // read, to bound the memory used by the cluster-wide Pod informer. It keeps the metadata (minus managed fields),
-// Status.Phase, and Status.StartTime.
+// the termination grace period for workload disruption budgets, Status.Phase, and Status.StartTime.
 func StripPodForReadiness(obj any) (any, error) {
 	pod, ok := obj.(*corev1.Pod)
 	if !ok {
 		return obj, nil
 	}
 	pod.ManagedFields = nil
-	pod.Spec = corev1.PodSpec{}
+	pod.Spec = corev1.PodSpec{TerminationGracePeriodSeconds: pod.Spec.TerminationGracePeriodSeconds}
 	pod.Status = corev1.PodStatus{Phase: pod.Status.Phase, StartTime: pod.Status.StartTime}
 	return pod, nil
 }
