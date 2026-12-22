@@ -26,6 +26,7 @@ import (
 	_ "k8s.io/client-go/plugin/pkg/client/auth"
 
 	corev1 "k8s.io/api/core/v1"
+	eventsv1 "k8s.io/api/events/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
@@ -165,7 +166,8 @@ func main() {
 			DefaultTransform: cache.TransformStripManagedFields(),
 			ByObject: map[client.Object]cache.ByObject{
 				// The WorkloadClass controller watches every Pod in the cluster; keep only what it reads.
-				&corev1.Pod{}: {Transform: controller.StripPodForReadiness},
+				&corev1.Pod{}:     {Transform: controller.StripPodForReadiness},
+				&eventsv1.Event{}: {Field: controller.LeaseEventFilter()},
 			},
 		},
 		Metrics:                metricsServerOptions,
@@ -199,20 +201,27 @@ func main() {
 	}
 	// nolint:goconst
 	webhooksEnabled := os.Getenv("ENABLE_WEBHOOKS") != "false"
+	var leaseNamespace string
 	if webhooksEnabled {
+		leaseNamespace = os.Getenv("POD_NAMESPACE")
 		if err := webhookv1alpha1.SetupWorkloadClassGuardrailWebhookWithManager(mgr); err != nil {
 			setupLog.Error(err, "Failed to create webhook", "webhook", "WorkloadClassGuardrail")
 			os.Exit(1)
 		}
-		if err := internalwebhook.SetupDisruptionWebhookWithManager(mgr); err != nil {
+		var request internalwebhook.LeaseRequester
+		if leaseNamespace != "" {
+			request = controller.LeaseRequester(mgr.GetEventRecorder(controller.LeaseReporter))
+		}
+		if err := internalwebhook.SetupDisruptionWebhookWithLeaseRequester(mgr, request); err != nil {
 			setupLog.Error(err, "Failed to create webhook", "webhook", "Disruption")
 			os.Exit(1)
 		}
 	}
 	if err := (&controller.WorkloadClassReconciler{
-		EnableWorkloadPDBs: webhooksEnabled,
-		Client:             mgr.GetClient(),
-		Scheme:             mgr.GetScheme(),
+		EnableWorkloadPDBs:    webhooksEnabled,
+		LeaseManagerNamespace: leaseNamespace,
+		Client:                mgr.GetClient(),
+		Scheme:                mgr.GetScheme(),
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "workloadclass")
 		os.Exit(1)

@@ -23,12 +23,15 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
+	corev1 "k8s.io/api/core/v1"
+	policyv1 "k8s.io/api/policy/v1"
 	"k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -45,12 +48,13 @@ import (
 // The envtest suite runs the DisruptionWebhook behind a real API server, registered the same way as in cmd/main.go,
 // with the ValidatingWebhookConfiguration generated in config/webhook.
 var (
-	ctx       context.Context
-	cancel    context.CancelFunc
-	k8sClient client.Client
-	mgrCache  client.Reader
-	cfg       *rest.Config
-	testEnv   *envtest.Environment
+	ctx           context.Context
+	cancel        context.CancelFunc
+	k8sClient     client.Client
+	mgrCache      client.Reader
+	cfg           *rest.Config
+	testEnv       *envtest.Environment
+	leaseRequests atomic.Int32
 )
 
 func TestDisruptionWebhookIntegration(t *testing.T) {
@@ -103,7 +107,9 @@ var _ = BeforeSuite(func() {
 
 	mgrCache = mgr.GetCache()
 
-	Expect(SetupDisruptionWebhookWithManager(mgr)).To(Succeed())
+	Expect(SetupDisruptionWebhookWithLeaseRequester(mgr, func(*corev1.Pod, *policyv1.PodDisruptionBudget, workloadsv1alpha1.Subject) {
+		leaseRequests.Add(1)
+	})).To(Succeed())
 
 	go func() {
 		defer GinkgoRecover()
@@ -120,7 +126,7 @@ var _ = BeforeSuite(func() {
 		return conn.Close()
 	}).Should(Succeed())
 
-	// Confirm the Pod, Namespace, and WorkloadClass informers pre-registered by SetupDisruptionWebhookWithManager
+	// Confirm that the Pod, Namespace, WorkloadClass and PDB informers used by admission
 	// have synced before the specs run.
 	Expect(mgr.GetCache().WaitForCacheSync(ctx)).To(BeTrue())
 })

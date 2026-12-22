@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"math"
 	"slices"
 	"strings"
 	"time"
@@ -30,6 +31,7 @@ import (
 	policyv1 "k8s.io/api/policy/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"sigs.k8s.io/workload-class/internal/utils"
@@ -171,6 +173,14 @@ func (r *WorkloadClassReconciler) waitForReplicas(ctx context.Context, b *policy
 	now := r.now()
 	first, err := time.Parse(time.RFC3339Nano, b.Annotations[emptySince])
 	if err != nil || first.After(now) {
+		// An empty workload can outlive its lease. Do not leave the next
+		// replica an open budget during the scale-to-zero grace period.
+		if b.Annotations[utils.BypassOwnerAnnotation] != "" || b.Annotations[utils.BypassExpirationAnnotation] != "" {
+			utils.ClearPDBLease(b)
+			minimum := intstr.FromInt32(math.MaxInt32)
+			b.Spec.MinAvailable = &minimum
+			b.Spec.MaxUnavailable = nil
+		}
 		metav1.SetMetaDataAnnotation(&b.ObjectMeta, emptySince, now.Format(time.RFC3339Nano))
 		return emptyGrace, r.Update(ctx, b)
 	}
