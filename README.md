@@ -68,9 +68,9 @@ Inspect the PDB annotations `workloads.x-k8s.io/bypass-owner` (JSON subject) and
 
 For Deployment `frontend`, class A owns `wc-deployment-frontend` via a controller reference. Scaling or replacing replicas does not require new budgets. If class B takes over the whole workload, the controller updates the live budget in place, preserving its name and UID and clearing any stale lease annotations.
 
-If class C takes over a subset, it gets a separate partition such as `wc-deployment-frontend-a1b2c3d4`. The suffix stays with that partition even if the original budget disappears. A split is not atomic: Kubernetes can temporarily reject evictions while two budgets overlap. Deleting a class can also garbage-collect its budgets before another class takes ownership.
+If class C takes over a subset, it gets a separate partition such as `wc-deployment-frontend-1`. The suffix stays with that partition even if the original budget disappears. A split is not atomic: Kubernetes can temporarily reject evictions while two budgets overlap. Deleting a class can also garbage-collect its budgets before another class takes ownership.
 
-The controller waits five minutes after observing a live workload with no governed Pods before removing its budget. Returning Pods cancel the wait. Confirmed workload deletion and user PDB precedence do not wait for this timer.
+The controller waits five minutes after observing a live workload with no active Pods before removing its budget. Returning Pods cancel the wait. Confirmed workload deletion, user PDB precedence and selectors that now match another workload do not wait for this timer.
 
 ### Inspect a sample
 
@@ -88,6 +88,8 @@ kubectl get -n sample workloadclass critical-batch -o yaml
 Apply the updated CRDs, webhook configuration and RBAC together. Custom roles need read access to Pods, namespaces, Deployments, ReplicaSets, StatefulSets, DaemonSets and Jobs, plus read and write access to PDBs. No Pod patch permission is required. If upgrading from an experimental controller, inspect old budget selectors and ownership before enabling managed budgets. Check controller references and the `workloads.x-k8s.io/workload-uid` label rather than relying on names.
 
 Leasing requires the standard installation's fail-closed webhook and `POD_NAMESPACE` from the Downward API (`metadata.namespace`). It is disabled in `kube-system` and the controller namespace. The manager needs `create`, `patch`, `list` and `watch` on `events.k8s.io` Events. Do not change the webhook to fail open: the PDB itself cannot distinguish the holder from other callers.
+
+During a rolling upgrade, wait until every serving replica enforces lease ownership before allowing out-of-window requests. Before downgrading, stop those requests and let active leases expire. An older replica may admit a different allowed subject while the PDB is open.
 
 Before disabling webhooks or uninstalling, stop new bypass requests, retire the classes and verify their managed budgets are gone while the controller is still running. Then remove the webhook registration before stopping its server. Setting `ENABLE_WEBHOOKS=false` also stops managed budget reconciliation; it does not clean up existing budgets. A stranded closed budget can block drains, and a stranded open budget loses its holder check.
 

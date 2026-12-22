@@ -208,10 +208,9 @@ func main() {
 			setupLog.Error(err, "Failed to create webhook", "webhook", "WorkloadClassGuardrail")
 			os.Exit(1)
 		}
-		var request internalwebhook.LeaseRequester
-		if leaseNamespace != "" {
-			request = controller.LeaseRequester(mgr.GetEventRecorder(controller.LeaseReporter))
-		}
+		// Every serving replica checks the holder, even if this replica
+		// cannot grant leases because its own namespace is unknown.
+		request := controller.LeaseRequester(mgr.GetEventRecorder(controller.LeaseReporter))
 		if err := internalwebhook.SetupDisruptionWebhookWithLeaseRequester(mgr, request); err != nil {
 			setupLog.Error(err, "Failed to create webhook", "webhook", "Disruption")
 			os.Exit(1)
