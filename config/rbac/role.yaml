@@ -5,8 +5,18 @@ metadata:
   name: manager-role
 rules:
 - apiGroups:
+  - ""
+  resources:
+  - namespaces
+  - pods
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
   - workloads.x-k8s.io
   resources:
+  - gkespotplacementpolicies
   - workloadclasses
   - workloadclassguardrails
   verbs:
@@ -16,6 +26,7 @@ rules:
 - apiGroups:
   - workloads.x-k8s.io
   resources:
+  - gkespotplacementpolicies/status
   - workloadclasses/status
   - workloadclassguardrails/status
   verbs:
