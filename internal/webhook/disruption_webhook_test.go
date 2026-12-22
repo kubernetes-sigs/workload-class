@@ -87,6 +87,8 @@ func TestHandle(t *testing.T) {
 		name      string
 		req       admissionv1.AdmissionRequest
 		getPodErr error
+		getNSErr  error
+		enforced  bool
 		listWCErr error
 		getWCErr  error
 		getWCResp *workloadsv1alpha1.WorkloadClass
@@ -105,9 +107,18 @@ func TestHandle(t *testing.T) {
 			want:      admission.Allowed("Not an eviction"),
 		},
 		{
-			name: "errorGettingBestMatchWC", req: evictionRequest,
-			readiness: workloadsv1alpha1.ReadinessNotReady, listWCErr: fmt.Errorf("error listing WorkloadClasses"),
-			want: admission.Allowed("Failed to get WorkloadClass matches this pod or namespace"),
+			name: "errorGettingNamespace", req: evictionRequest, getNSErr: fmt.Errorf("read failed"),
+			getWCResp: wc, readiness: workloadsv1alpha1.ReadinessReady,
+			want: admission.Errored(http.StatusInternalServerError, fmt.Errorf("failed to get Namespace %s: read failed", testNamespace)),
+		},
+		{
+			name: "errorGettingEnforcedClass", req: evictionRequest, enforced: true, getWCErr: fmt.Errorf("read failed"),
+			getWCResp: wc, readiness: workloadsv1alpha1.ReadinessReady,
+			want: admission.Errored(http.StatusInternalServerError, fmt.Errorf("failed to get enforced WorkloadClass %s/wc: read failed", testNamespace)),
+		},
+		{
+			name: "errorListingClasses", req: evictionRequest, listWCErr: fmt.Errorf("read failed"),
+			want: admission.Errored(http.StatusInternalServerError, fmt.Errorf("failed to list WorkloadClasses: read failed")),
 		},
 		{
 			name: "bestMatchWCIsNil", req: evictionRequest,
@@ -157,14 +168,18 @@ func TestHandle(t *testing.T) {
 				listResp.Items = []workloadsv1alpha1.WorkloadClass{*wcCopy}
 			}
 
-			v := &DisruptionWebhook{Client: createClient(nil, tc.getWCErr, tc.listWCErr, tc.getPodErr, nsNoAnnotation, wcCopy, listResp, pod)}
-			admissionResponse := v.Handle(ctx, admission.Request{AdmissionRequest: tc.req})
-
-			if admissionResponse.Allowed != tc.want.Allowed {
-				t.Errorf("Handle() returned an unexpected response: got %v, want %v", admissionResponse, tc.want)
+			ns := nsNoAnnotation.DeepCopy()
+			if tc.enforced {
+				ns.Labels = map[string]string{workloadsv1alpha1.EnforcedWorkloadClassLabel: wc.Name}
 			}
-			if admissionResponse.Result != nil && tc.want.Result != nil && admissionResponse.Result.Message != tc.want.Result.Message {
-				t.Errorf("Handle() returned an unexpected message: got %q, want %q", admissionResponse.Result.Message, tc.want.Result.Message)
+			v := &DisruptionWebhook{Client: createClient(tc.getNSErr, tc.getWCErr, tc.listWCErr, tc.getPodErr, ns, wcCopy, listResp, pod)}
+			for _, dryRun := range []bool{false, true} {
+				req := admission.Request{AdmissionRequest: tc.req}
+				req.DryRun = &dryRun
+				got := v.Handle(ctx, req)
+				if got.Allowed != tc.want.Allowed || got.Result == nil || got.Result.Code != tc.want.Result.Code || got.Result.Message != tc.want.Result.Message {
+					t.Errorf("Handle(dryRun=%t) = %v, want %v", dryRun, got, tc.want)
+				}
 			}
 		})
 	}

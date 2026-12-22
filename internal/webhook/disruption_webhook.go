@@ -56,8 +56,8 @@ func (v *DisruptionWebhook) Handle(ctx context.Context, req admission.Request) a
 	// 3. Find matching WorkloadClass
 	bestWC, err := v.bestMatchWorkloadClass(ctx, pod)
 	if err != nil {
-		log.Error(err, "failed to get WorkloadClass for Pod", "pod", pod)
-		return admission.Allowed("Failed to get WorkloadClass matches this pod or namespace")
+		log.Error(err, "Failed to resolve WorkloadClass for Pod")
+		return admission.Errored(http.StatusInternalServerError, err)
 	}
 
 	if bestWC == nil {
