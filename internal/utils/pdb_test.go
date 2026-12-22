@@ -196,6 +196,7 @@ func managedPDBForTest() policyv1.PodDisruptionBudget {
 	return policyv1.PodDisruptionBudget{
 		ObjectMeta: metav1.ObjectMeta{
 			Namespace: wc.Namespace, Name: PDBName("Deployment", "frontend", ""),
+			Annotations:     map[string]string{WorkloadKindAnnotation: "Deployment", WorkloadNameAnnotation: "frontend"},
 			Labels:          map[string]string{ManagedByLabel: ManagedByValue, WorkloadUIDLabel: "deployment-uid"},
 			OwnerReferences: []metav1.OwnerReference{*ref},
 		},
@@ -213,6 +214,8 @@ func TestIsManagedPDB(t *testing.T) {
 		want   bool
 	}{
 		{"managed", nil, true},
+		{"missing workload name", func(p *policyv1.PodDisruptionBudget) { delete(p.Annotations, WorkloadNameAnnotation) }, false},
+		{"inconsistent partition", func(p *policyv1.PodDisruptionBudget) { p.Labels[PartitionIDLabel] = "2" }, false},
 		{"another version", func(p *policyv1.PodDisruptionBudget) { p.OwnerReferences[0].APIVersion = "workloads.x-k8s.io/v1beta1" }, true},
 		{"labels only", func(p *policyv1.PodDisruptionBudget) { p.OwnerReferences = nil }, false},
 		{"owner only", func(p *policyv1.PodDisruptionBudget) { p.Labels = nil }, false},

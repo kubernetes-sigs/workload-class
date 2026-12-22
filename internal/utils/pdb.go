@@ -35,6 +35,9 @@ import (
 )
 
 const (
+	// WorkloadKindAnnotation and WorkloadNameAnnotation identify the selector source.
+	WorkloadKindAnnotation = "workloads.x-k8s.io/workload-kind"
+	WorkloadNameAnnotation = "workloads.x-k8s.io/workload-name"
 	// ManagedByLabel and ManagedByValue mark budgets managed by the WorkloadClass controller.
 	ManagedByLabel = "workloads.x-k8s.io/managed-by"
 	ManagedByValue = "workloadclass"
@@ -124,6 +127,10 @@ func SyncPDBWithWorkloadClass(wc *workloadsv1alpha1.WorkloadClass, pdb *policyv1
 // workload UIDs and the partition identity.
 func IsManagedPDB(pdb *policyv1.PodDisruptionBudget) bool {
 	if pdb == nil || pdb.Labels[ManagedByLabel] != ManagedByValue || pdb.Labels[WorkloadUIDLabel] == "" {
+		return false
+	}
+	kind, name := pdb.Annotations[WorkloadKindAnnotation], pdb.Annotations[WorkloadNameAnnotation]
+	if kind == "" || name == "" || pdb.Name != PDBName(kind, name, pdb.Labels[PartitionIDLabel]) {
 		return false
 	}
 	owner := metav1.GetControllerOfNoCopy(pdb)
