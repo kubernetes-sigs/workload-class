@@ -146,8 +146,8 @@ func TestBestMatchWorkloadClass(t *testing.T) {
 	ctx := t.Context()
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			v := &DisruptionWebhook{Client: createClient(tc.getNSError, tc.getWCError, tc.listWCError, nil, tc.getNSResult, tc.getWCResult, tc.listWCResult, nil)}
-			gotBestMatch, err := v.bestMatchWorkloadClass(ctx, pod)
+			reader := createClient(tc.getNSError, tc.getWCError, tc.listWCError, nil, tc.getNSResult, tc.getWCResult, tc.listWCResult, nil)
+			gotBestMatch, err := bestMatchWorkloadClass(ctx, reader, pod)
 			if (err != nil) != tc.wantErr {
 				t.Fatalf("bestMatchWorkloadClass() error = %v, wantErr %v", err, tc.wantErr)
 			}

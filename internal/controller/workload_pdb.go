@@ -111,7 +111,7 @@ type budgetTarget struct {
 }
 type budgetPlan struct {
 	hints         leaseHints
-	leaseDelay    time.Duration
+	leaseDeadline time.Time
 	grace         map[workloadID]int64
 	governed      map[types.UID]budgetKey
 	partitions    map[workloadID]int
@@ -133,20 +133,20 @@ func (r *WorkloadClassReconciler) reconcileBudgets(ctx context.Context, req ctrl
 	if len(classes.Items) == 0 {
 		return ctrl.Result{}, nil
 	}
+	var budgets policyv1.PodDisruptionBudgetList
+	if err := r.List(ctx, &budgets, client.InNamespace(ns)); err != nil {
+		return ctrl.Result{}, err
+	}
 	// A status event will requeue us. Don't hand off a budget using stale policy.
 	for i := range classes.Items {
 		wc := &classes.Items[i]
 		cond := meta.FindStatusCondition(wc.Status.Conditions, api.ConditionTypeValidated)
 		if wc.DeletionTimestamp.IsZero() && (cond == nil || cond.ObservedGeneration != wc.Generation) {
-			return ctrl.Result{}, nil
+			return r.expireWhilePending(ctx, classes.Items, budgets.Items)
 		}
 	}
 	var pods corev1.PodList
 	if err := r.List(ctx, &pods, client.InNamespace(ns)); err != nil {
-		return ctrl.Result{}, err
-	}
-	var budgets policyv1.PodDisruptionBudgetList
-	if err := r.List(ctx, &budgets, client.InNamespace(ns)); err != nil {
 		return ctrl.Result{}, err
 	}
 	userSelectors, err := utils.UserPDBSelectors(budgets.Items)
@@ -158,10 +158,9 @@ func (r *WorkloadClassReconciler) reconcileBudgets(ctx context.Context, req ctrl
 	if err := r.planBudgets(ctx, ns, plan, classes.Items, pods.Items); err != nil {
 		return ctrl.Result{}, err
 	}
-	plan.hints, err = r.readLeaseHints(ctx, ns)
-	if err != nil {
-		return ctrl.Result{}, err
-	}
+	// A failed Event list must not delay release of an existing lease.
+	hints, hintErr := r.readLeaseHints(ctx, ns)
+	plan.hints = hints
 	delay, err := r.applyBudgets(ctx, plan)
 	if err != nil {
 		return ctrl.Result{}, err
@@ -174,7 +173,13 @@ func (r *WorkloadClassReconciler) reconcileBudgets(ctx context.Context, req ctrl
 			}
 		}
 	}
-	return ctrl.Result{RequeueAfter: minPositiveDuration(delay, plan.leaseDelay)}, nil
+	if hintErr != nil {
+		return ctrl.Result{}, hintErr
+	}
+	if !plan.leaseDeadline.IsZero() {
+		delay = minPositiveDuration(delay, max(time.Nanosecond, plan.leaseDeadline.Sub(r.now())))
+	}
+	return ctrl.Result{RequeueAfter: delay}, nil
 }
 
 func newBudgetPlan(budgets []policyv1.PodDisruptionBudget) *budgetPlan {

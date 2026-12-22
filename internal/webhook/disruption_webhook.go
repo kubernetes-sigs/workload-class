@@ -119,18 +119,32 @@ func (v *DisruptionWebhook) Handle(ctx context.Context, req admission.Request) a
 	}
 
 	// 3. Find matching WorkloadClass
-	bestWC, err := v.bestMatchWorkloadClass(ctx, pod)
+	bestWC, err := bestMatchWorkloadClass(ctx, v.Client, pod)
 	if err != nil {
 		log.Error(err, "Failed to resolve WorkloadClass for Pod")
 		return admission.Errored(http.StatusInternalServerError, err)
 	}
 
+	response := v.evaluateEviction(ctx, req, pod, bestWC)
+	if response.Allowed && v.RequestLease != nil && v.liveReader != nil {
+		current, err := admissionInputsCurrent(ctx, v.liveReader, pod, bestWC)
+		if err != nil {
+			return admission.Errored(http.StatusInternalServerError, err)
+		}
+		if !current {
+			return retryEviction("Pod or governing WorkloadClass changed; retry eviction")
+		}
+	}
+	return response
+}
+
+func (v *DisruptionWebhook) evaluateEviction(ctx context.Context, req admission.Request, pod *corev1.Pod, bestWC *workloadsv1alpha1.WorkloadClass) admission.Response {
 	if bestWC == nil {
 		// No WorkloadClass matches this pod or namespace, allow eviction by default.
 		return admission.Allowed("No WorkloadClass matches this pod or namespace")
 	}
 
-	log = log.WithValues("workloadClass", bestWC.Name)
+	log := logf.FromContext(ctx).WithValues("workloadClass", bestWC.Name, "namespace", pod.Namespace, "name", pod.Name, "user", req.UserInfo.Username)
 
 	// 4. Check Guardrail/spec validation (if it fails, we don't enforce constraints)
 	// Readiness and validation are written in the same status patch. Don't
