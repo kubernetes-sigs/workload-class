@@ -25,6 +25,7 @@ import (
 	authv1 "k8s.io/api/authentication/v1"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
@@ -165,6 +166,9 @@ func TestHandle(t *testing.T) {
 			if tc.getWCResp != nil {
 				wcCopy = tc.getWCResp.DeepCopy()
 				wcCopy.Status.MaintenanceReadiness = tc.readiness
+				if meta.FindStatusCondition(wcCopy.Status.Conditions, workloadsv1alpha1.ConditionTypeValidated) == nil {
+					wcCopy.Status.Conditions = append(wcCopy.Status.Conditions, metav1.Condition{Type: workloadsv1alpha1.ConditionTypeValidated, Status: metav1.ConditionTrue})
+				}
 				listResp.Items = []workloadsv1alpha1.WorkloadClass{*wcCopy}
 			}
 

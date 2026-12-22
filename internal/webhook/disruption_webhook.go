@@ -22,6 +22,7 @@ import (
 	"net/http"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -117,11 +118,14 @@ func (v *DisruptionWebhook) Handle(ctx context.Context, req admission.Request) a
 	log = log.WithValues("workloadClass", bestWC.Name)
 
 	// 4. Check Guardrail/spec validation (if it fails, we don't enforce constraints)
-	for _, cond := range bestWC.Status.Conditions {
-		if cond.Type == workloadsv1alpha1.ConditionTypeValidated && cond.Status == metav1.ConditionFalse {
-			log.Info("WorkloadClass failed Guardrail validation, ignoring constraints")
-			return admission.Allowed("WorkloadClass failed Guardrail validation")
-		}
+	// Readiness and validation are written in the same status patch. Don't
+	// reuse an earlier generation's Ready or invalid status on a new spec.
+	validated := meta.FindStatusCondition(bestWC.Status.Conditions, workloadsv1alpha1.ConditionTypeValidated)
+	if validated == nil || validated.ObservedGeneration != bestWC.Generation || validated.Status == metav1.ConditionUnknown {
+		return admission.Denied(fmt.Sprintf("Eviction blocked: WorkloadClass %s is awaiting validation", bestWC.Name))
+	}
+	if validated.Status == metav1.ConditionFalse {
+		return admission.Allowed("WorkloadClass failed Guardrail validation")
 	}
 
 	// 5. Request-specific check: Identity-Based Filtering

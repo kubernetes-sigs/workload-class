@@ -94,7 +94,7 @@ var _ = Describe("DisruptionWebhook", func() {
 			reason = workloadsv1alpha1.ReasonValidationFailed
 		}
 		meta.SetStatusCondition(&wc.Status.Conditions, metav1.Condition{
-			Type: workloadsv1alpha1.ConditionTypeValidated, Status: validated, Reason: reason, Message: "set by test",
+			Type: workloadsv1alpha1.ConditionTypeValidated, Status: validated, Reason: reason, Message: "set by test", ObservedGeneration: wc.Generation,
 		})
 		if maintenanceMessage != "" {
 			meta.SetStatusCondition(&wc.Status.Conditions, metav1.Condition{
@@ -231,6 +231,15 @@ var _ = Describe("DisruptionWebhook", func() {
 		expectAllowed(k8sClient, pod)
 	})
 
+	It("does not reuse Ready from a previous spec generation", func() {
+		wc := newWorkloadClass("web", metav1.ConditionTrue, workloadsv1alpha1.ReadinessReady, "")
+		pod := newPod("web-1", map[string]string{"app": evictionApp})
+		expectAllowed(k8sClient, pod)
+		wc.Spec.DisruptionPolicy.MaxNonDisruptionDurationDays = 10
+		Expect(k8sClient.Update(ctx, wc)).To(Succeed())
+		waitForCached(wc)
+		expectDenied(k8sClient, pod, "awaiting validation")
+	})
 	It("does not enforce a WorkloadClass that failed validation", func() {
 		newWorkloadClass("web", metav1.ConditionFalse, workloadsv1alpha1.ReadinessNotReady, maintenanceDenied)
 		pod := newPod("web-1", map[string]string{"app": evictionApp})
