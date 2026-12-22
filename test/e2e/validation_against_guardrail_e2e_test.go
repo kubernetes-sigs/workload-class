@@ -48,64 +48,21 @@ const (
 	pollInterval = 2 * time.Second
 )
 
-// These specs deploy the controller manager to a Kind cluster and exercise WorkloadClass validation end to
+// These specs exercise WorkloadClass validation on a Kind cluster end to
 // end: the Validated status condition written by the WorkloadClass controller, re-validation triggered by
 // watches on WorkloadClassGuardrails and sibling WorkloadClasses, CRD schema validation, and the
 // WorkloadClassGuardrail validating admission webhook.
 var _ = Describe("WorkloadClass validation", Ordered, ContinueOnFailure, func() {
 	BeforeAll(func() {
-		By("creating the manager namespace")
-		_, err := utils.Run(exec.Command("kubectl", "create", "ns", namespace))
-		Expect(err).NotTo(HaveOccurred(), "Failed to create the manager namespace")
-
-		By("labeling the manager namespace to enforce the restricted security policy")
-		_, err = utils.Run(exec.Command("kubectl", "label", "--overwrite", "ns", namespace,
-			"pod-security.kubernetes.io/enforce=restricted"))
-		Expect(err).NotTo(HaveOccurred(), "Failed to label the manager namespace")
-
-		By("installing CRDs")
-		_, err = utils.Run(exec.Command("make", "install"))
-		Expect(err).NotTo(HaveOccurred(), "Failed to install CRDs")
-
-		By("deploying the controller manager")
-		_, err = utils.Run(exec.Command("make", "deploy", fmt.Sprintf("IMG=%s", managerImage)))
-		Expect(err).NotTo(HaveOccurred(), "Failed to deploy the controller manager")
-
-		By("waiting for the controller manager pod to be running")
-		Eventually(func(g Gomega) {
-			out, err := utils.Run(exec.Command("kubectl", "get", "pods", "-n", namespace,
-				"-l", "control-plane=controller-manager",
-				"-o", "jsonpath={.items[*].status.phase}"))
-			g.Expect(err).NotTo(HaveOccurred())
-			g.Expect(strings.Fields(out)).To(ConsistOf("Running"))
-		}, 5*time.Minute, pollInterval).Should(Succeed())
-
 		By("creating the test namespace")
-		_, err = utils.Run(exec.Command("kubectl", "create", "ns", testNamespace))
+		_, err := utils.Run(exec.Command("kubectl", "create", "ns", testNamespace))
 		Expect(err).NotTo(HaveOccurred(), "Failed to create the test namespace")
-
-		By("waiting for the WorkloadClassGuardrail webhook to serve requests")
-		Eventually(func() error {
-			_, err := apply(newGuardrail("wc-e2e-webhook-probe",
-				workloadsv1alpha1.Disruption{MaxNonDisruptionDurationDays: 365}))
-			return err
-		}, pollTimeout, 5*time.Second).Should(Succeed())
-		deleteTestGuardrails()
 	})
 
 	AfterAll(func() {
 		By("deleting the test resources")
 		deleteTestGuardrails()
 		_, _ = utils.Run(exec.Command("kubectl", "delete", "ns", testNamespace, "--ignore-not-found"))
-
-		By("undeploying the controller manager")
-		_, _ = utils.Run(exec.Command("make", "undeploy"))
-
-		By("uninstalling CRDs")
-		_, _ = utils.Run(exec.Command("make", "uninstall"))
-
-		By("removing the manager namespace")
-		_, _ = utils.Run(exec.Command("kubectl", "delete", "ns", namespace, "--ignore-not-found"))
 	})
 
 	AfterEach(func() {
@@ -300,7 +257,7 @@ var _ = Describe("WorkloadClass validation", Ordered, ContinueOnFailure, func() 
 	})
 
 	Context("podSelector overlap", func() {
-		It("reports the overlap on both WorkloadClasses without failing validation, and clears it when one selector changes", func() {
+		It("reports overlap on both valid classes and clears it when a selector changes", func() {
 			mustApply(newWorkloadClass("web", map[string]string{"app": "web"}, withMaxNonDisruptionDays(7)))
 			mustApply(newWorkloadClass("web-frontend", map[string]string{"app": "web", "tier": "frontend"},
 				withMaxNonDisruptionDays(7)))
@@ -551,38 +508,39 @@ func eventuallyValidated(name string, status metav1.ConditionStatus, reason stri
 	messageMatchers ...types.GomegaMatcher,
 ) {
 	GinkgoHelper()
-	Eventually(func(g Gomega) {
-		wc, err := getWorkloadClass(name)
-		g.Expect(err).NotTo(HaveOccurred())
-
-		c := meta.FindStatusCondition(wc.Status.Conditions, workloadsv1alpha1.ConditionTypeValidated)
-		g.Expect(c).NotTo(BeNil(), "WorkloadClass %q has no Validated condition", name)
-		g.Expect(c.ObservedGeneration).To(Equal(wc.Generation), "Validated condition is stale")
-		g.Expect(c.Status).To(Equal(status), "unexpected status; message: %s", c.Message)
-		g.Expect(c.Reason).To(Equal(reason), "unexpected reason; message: %s", c.Message)
-		for _, m := range messageMatchers {
-			g.Expect(c.Message).To(m)
-		}
-	}, pollTimeout, pollInterval).Should(Succeed())
+	eventuallyCondition(name, workloadsv1alpha1.ConditionTypeValidated, status, reason, messageMatchers...)
 }
 
 func eventuallyOverlap(name string, status metav1.ConditionStatus, reason string,
 	messageMatchers ...types.GomegaMatcher,
 ) {
 	GinkgoHelper()
+	eventuallyCondition(name, workloadsv1alpha1.ConditionTypePodSelectorOverlap, status, reason, messageMatchers...)
+}
+
+func eventuallyCondition(name, kind string, status metav1.ConditionStatus, reason string,
+	messageMatchers ...types.GomegaMatcher,
+) {
+	GinkgoHelper()
 	Eventually(func(g Gomega) {
 		wc, err := getWorkloadClass(name)
 		g.Expect(err).NotTo(HaveOccurred())
-
-		c := meta.FindStatusCondition(wc.Status.Conditions, workloadsv1alpha1.ConditionTypePodSelectorOverlap)
-		g.Expect(c).NotTo(BeNil(), "WorkloadClass %q has no PodSelectorOverlap condition", name)
-		g.Expect(c.ObservedGeneration).To(Equal(wc.Generation), "PodSelectorOverlap condition is stale")
-		g.Expect(c.Status).To(Equal(status), "unexpected status; message: %s", c.Message)
-		g.Expect(c.Reason).To(Equal(reason), "unexpected reason; message: %s", c.Message)
-		for _, m := range messageMatchers {
-			g.Expect(c.Message).To(m)
-		}
+		expectCondition(g, wc, kind, status, reason, messageMatchers...)
 	}, pollTimeout, pollInterval).Should(Succeed())
+}
+
+func expectCondition(g Gomega, wc *workloadsv1alpha1.WorkloadClass, kind string, status metav1.ConditionStatus,
+	reason string, messageMatchers ...types.GomegaMatcher,
+) {
+	GinkgoHelper()
+	c := meta.FindStatusCondition(wc.Status.Conditions, kind)
+	g.Expect(c).NotTo(BeNil(), "WorkloadClass %q has no %s condition", wc.Name, kind)
+	g.Expect(c.ObservedGeneration).To(Equal(wc.Generation), "%s condition is stale", kind)
+	g.Expect(c.Status).To(Equal(status), "unexpected status; message: %s", c.Message)
+	g.Expect(c.Reason).To(Equal(reason), "unexpected reason; message: %s", c.Message)
+	for _, m := range messageMatchers {
+		g.Expect(c.Message).To(m)
+	}
 }
 
 // deleteTestGuardrails deletes every WorkloadClassGuardrail created by this file.
