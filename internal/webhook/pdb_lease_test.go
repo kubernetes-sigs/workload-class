@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -54,7 +55,7 @@ func TestLeaseAdmission(t *testing.T) {
 	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "app"}}
 	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: ns.Name, Name: "frontend-1", UID: "pod-uid", Labels: map[string]string{"app": "frontend"}}}
 	wc := &api.WorkloadClass{
-		ObjectMeta: metav1.ObjectMeta{Namespace: ns.Name, Name: "restricted", UID: "wc-uid", Generation: 2},
+		ObjectMeta: metav1.ObjectMeta{Namespace: ns.Name, Name: "restricted", UID: "wc-uid", Generation: 2, ResourceVersion: "100"},
 		Spec: api.WorkloadClassSpec{
 			PodSelector:      &metav1.LabelSelector{},
 			DisruptionPolicy: api.DisruptionPolicy{AllowedDisruptionsOutsideOfWindow: []api.Subject{user, group, sa}},
@@ -98,11 +99,36 @@ func TestLeaseAdmission(t *testing.T) {
 	checker := authv1.UserInfo{Username: user.Name}
 	operator := authv1.UserInfo{Username: "system:serviceaccount:system:operator"}
 	member := authv1.UserInfo{Username: user.Name, Groups: []string{group.Name}}
+
+	// The API server already sees a leased budget and the new class revision,
+	// while a lagging webhook replica may still observe an open window.
+	liveWC := wc.DeepCopy()
+	liveWC.ResourceVersion = "101"
+	revoked := liveWC.DeepCopy()
+	revoked.Generation++
+	revoked.Status.Conditions[0].ObservedGeneration = revoked.Generation
+	revoked.Spec.DisruptionPolicy.AllowedDisruptionsOutsideOfWindow = []api.Subject{user}
+	relabeled := pod.DeepCopy()
+	relabeled.Labels["app"] = "other"
+	relabeledBudget := current.DeepCopy()
+	relabeledBudget.Spec.Selector = unrelated.Spec.Selector
+	replacement := pod.DeepCopy()
+	replacement.UID = "replacement-uid"
+	adopted := pod.DeepCopy()
+	adopted.OwnerReferences = []metav1.OwnerReference{{Name: "new-owner", UID: "owner-uid"}}
+	enforced := ns.DeepCopy()
+	enforced.Labels = map[string]string{api.EnforcedWorkloadClassLabel: "enforced"}
+	otherClass := wc.DeepCopy()
+	otherClass.Name = "enforced"
+	otherClass.UID = "enforced-uid"
+	otherClass.Spec.PodSelector = nil
 	for _, tc := range []struct {
 		name                         string
 		caller                       authv1.UserInfo
 		cached, live                 *policyv1.PodDisruptionBudget
 		extra                        *policyv1.PodDisruptionBudget
+		liveObjects                  []client.Object
+		missingClass                 bool
 		dryRun, disabled, failLookup bool
 		readiness                    api.MaintenanceReadiness
 		wantCode                     int32
@@ -136,6 +162,17 @@ func TestLeaseAdmission(t *testing.T) {
 		{name: "live lookup failure", caller: operator, cached: current, failLookup: true, wantCode: 500},
 		{name: "no live lookup to request a closed budget", caller: checker, cached: closed, failLookup: true, wantCode: 429, wantHint: user},
 		{name: "feature disabled", caller: checker, cached: current, disabled: true, wantCode: 200},
+		{name: "unchanged holder", caller: operator, cached: current, live: current, liveObjects: []client.Object{ns, pod, wc}, wantCode: 200},
+		{name: "window closed with lease for competitor", caller: checker, readiness: api.ReadinessReady, live: current, liveObjects: []client.Object{ns, pod, liveWC}, wantCode: 429},
+		{name: "holder revoked", caller: operator, cached: current, live: current, liveObjects: []client.Object{ns, pod, revoked}, wantCode: 429},
+		{name: "Pod relabeled into competitor's budget", caller: checker, live: relabeledBudget, liveObjects: []client.Object{ns, relabeled, wc}, dryRun: true, wantCode: 429},
+		{name: "Pod replaced", caller: operator, cached: current, live: current, liveObjects: []client.Object{ns, replacement, wc}, wantCode: 429},
+		{name: "Pod adopted", caller: operator, cached: current, live: current, liveObjects: []client.Object{ns, adopted, wc}, wantCode: 429},
+		{name: "new enforced class", caller: checker, readiness: api.ReadinessReady, live: current, liveObjects: []client.Object{enforced, pod, wc, otherClass}, wantCode: 429},
+		{name: "new matching class", caller: checker, missingClass: true, live: current, liveObjects: []client.Object{ns, pod, liveWC}, wantCode: 429},
+		{name: "still no class", caller: checker, missingClass: true, liveObjects: []client.Object{ns, pod}, wantCode: 200},
+		{name: "Pod lookup failure on cached allow", caller: checker, readiness: api.ReadinessReady, liveObjects: []client.Object{ns, wc}, wantCode: 500},
+		{name: "cached policy denial needs no confirmation", caller: authv1.UserInfo{Username: "unlisted"}, failLookup: true, wantCode: 403},
 		{name: "open window", caller: checker, cached: current, readiness: api.ReadinessReady, wantCode: 200},
 		{name: "overdue", caller: checker, cached: current, readiness: api.ReadinessOverdue, wantCode: 200},
 	} {
@@ -144,15 +181,22 @@ func TestLeaseAdmission(t *testing.T) {
 			if tc.readiness != "" {
 				w.Status.MaintenanceReadiness = tc.readiness
 			}
-			builder := fake.NewClientBuilder().WithScheme(s).WithObjects(ns, w, pod)
+			builder := fake.NewClientBuilder().WithScheme(s).WithObjects(ns, pod)
+			if !tc.missingClass {
+				builder.WithObjects(w)
+			}
 			for _, pdb := range []*policyv1.PodDisruptionBudget{tc.cached, tc.extra} {
 				if pdb != nil {
 					builder.WithObjects(pdb)
 				}
 			}
 			v := DisruptionWebhook{Client: builder.Build()}
-			if tc.live != nil {
-				v.liveReader = fake.NewClientBuilder().WithScheme(s).WithObjects(tc.live).Build()
+			if tc.live != nil || tc.liveObjects != nil {
+				live := fake.NewClientBuilder().WithScheme(s).WithObjects(tc.liveObjects...)
+				if tc.live != nil {
+					live.WithObjects(tc.live)
+				}
+				v.liveReader = live.Build()
 			} else if tc.failLookup {
 				v.liveReader = fake.NewClientBuilder().WithScheme(s).WithInterceptorFuncs(interceptor.Funcs{
 					List: func(context.Context, client.WithWatch, client.ObjectList, ...client.ListOption) error {
@@ -177,8 +221,12 @@ func TestLeaseAdmission(t *testing.T) {
 			if tc.wantCode == http.StatusTooManyRequests && (got.Result.Reason != metav1.StatusReasonTooManyRequests || (got.Result.Details != nil && got.Result.Details.RetryAfterSeconds != 0)) {
 				t.Errorf("unexpected retry response: %+v", got.Result)
 			}
-			if tc.wantHint.Kind == "" && len(hints) != 0 || tc.wantHint.Kind != "" && (len(hints) != 1 || hints[0] != tc.wantHint) {
-				t.Errorf("got hints %v, want %v", hints, tc.wantHint)
+			var wantHints []api.Subject
+			if tc.wantHint.Kind != "" {
+				wantHints = []api.Subject{tc.wantHint}
+			}
+			if !slices.Equal(hints, wantHints) {
+				t.Errorf("got hints %v, want %v", hints, wantHints)
 			}
 		})
 	}
