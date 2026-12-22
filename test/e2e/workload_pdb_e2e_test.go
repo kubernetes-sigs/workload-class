@@ -40,6 +40,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -51,9 +52,11 @@ import (
 // leave Pods, classes, namespace labels or PDBs behind for another spec.
 var _ = Describe("Per-workload PodDisruptionBudgets", Ordered, ContinueOnFailure, func() {
 	var f budgetFixture
+	var cfg *rest.Config
 
 	BeforeAll(func(ctx SpecContext) {
-		cfg, err := clientcmd.NewNonInteractiveDeferredLoadingClientConfig(
+		var err error
+		cfg, err = clientcmd.NewNonInteractiveDeferredLoadingClientConfig(
 			clientcmd.NewDefaultClientConfigLoadingRules(), &clientcmd.ConfigOverrides{}).ClientConfig()
 		Expect(err).NotTo(HaveOccurred())
 		s := runtime.NewScheme()
@@ -141,6 +144,10 @@ var _ = Describe("Per-workload PodDisruptionBudgets", Ordered, ContinueOnFailure
 		replacements := f.pods(ctx, dep.Name, 3)
 		Expect(podUIDs(replacements)).NotTo(ContainElement(pods[0].UID))
 		Expect(f.budgets(ctx, wantBudget{wc, dep, replacements, true})[0].UID).To(Equal(initial.UID))
+	})
+
+	It("leases one workload to one authorized subject until the original deadline", func(ctx SpecContext) {
+		exerciseWorkloadLease(ctx, f, cfg)
 	})
 
 	It("defers the entire workload to a user budget selecting just one replica", func(ctx SpecContext) {
@@ -333,11 +340,12 @@ type budgetFixture struct {
 }
 
 func (f budgetFixture) class(
-	ctx context.Context, name string, match map[string]string, open bool,
+	ctx context.Context, name string, match map[string]string, open bool, allowed ...workloadsv1alpha1.Subject,
 ) *workloadsv1alpha1.WorkloadClass {
 	GinkgoHelper()
 	wc := newWorkloadClass(name, match, withMaxNonDisruptionDays(10))
 	wc.Namespace = f.ns
+	wc.Spec.DisruptionPolicy.AllowedDisruptionsOutsideOfWindow = allowed
 	if match == nil {
 		wc.Spec.PodSelector = nil
 	}
@@ -379,6 +387,11 @@ func pauseTemplate(app string) corev1.PodTemplateSpec {
 
 func (f budgetFixture) deploy(ctx context.Context, name string, n int32) *appsv1.Deployment {
 	GinkgoHelper()
+	return f.deployWithGrace(ctx, name, n, 0)
+}
+
+func (f budgetFixture) deployWithGrace(ctx context.Context, name string, n int32, grace int64) *appsv1.Deployment {
+	GinkgoHelper()
 	dep := &appsv1.Deployment{
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: f.ns},
 		Spec: appsv1.DeploymentSpec{
@@ -388,6 +401,7 @@ func (f budgetFixture) deploy(ctx context.Context, name string, n int32) *appsv1
 		},
 	}
 	dep.Spec.Template.Spec.RestartPolicy = corev1.RestartPolicyAlways
+	dep.Spec.Template.Spec.TerminationGracePeriodSeconds = ptr.To(grace)
 	Expect(f.Create(ctx, dep)).To(Succeed())
 	return dep
 }
