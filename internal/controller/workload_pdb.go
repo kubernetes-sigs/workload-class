@@ -47,8 +47,8 @@ import (
 )
 
 const (
-	workloadKindKey    = "workloads.x-k8s.io/workload-kind"
-	workloadNameKey    = "workloads.x-k8s.io/workload-name"
+	workloadKindKey    = utils.WorkloadKindAnnotation
+	workloadNameKey    = utils.WorkloadNameAnnotation
 	unmanagedCondition = "UnmanagedWorkloads"
 )
 
@@ -166,9 +166,7 @@ func newBudgetPlan(budgets []policyv1.PodDisruptionBudget) *budgetPlan {
 			continue
 		}
 		id := workloadID{b.Annotations[workloadKindKey], b.Annotations[workloadNameKey], types.UID(b.Labels[utils.WorkloadUIDLabel])}
-		if id.kind == "" || id.name == "" || b.Name != utils.PDBName(id.kind, id.name, b.Labels[utils.PartitionIDLabel]) {
-			continue
-		}
+
 		p.existing[id] = append(p.existing[id], b)
 	}
 	return p
@@ -212,6 +210,12 @@ func (r *WorkloadClassReconciler) planBudgets(ctx context.Context, ns string, p 
 	if err != nil {
 		return err
 	}
+	// SelectorBestMatch skips invalid selectors. They can't outrank a
+	// valid class and must not stop reconciliation of unrelated budgets.
+	classes = slices.DeleteFunc(slices.Clone(classes), func(wc api.WorkloadClass) bool {
+		_, err := metav1.LabelSelectorAsSelector(wc.Spec.PodSelector)
+		return err != nil
+	})
 	candidates := map[budgetKey]budgetCandidate{}
 	members := memberIndex{byLabel: make(map[labelPair][]budgetMember)}
 	for i := range pods {

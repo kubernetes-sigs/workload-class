@@ -300,3 +300,13 @@ func TestWorkloadBudgetCardinality(t *testing.T) {
 		})
 	}
 }
+
+func TestMalformedSiblingDoesNotBlockBudgetSync(t *testing.T) {
+	s := newScaleScenario(1, 1)
+	invalid := scaleClass("invalid", 1, nil)
+	invalid.Spec.PodSelector = &metav1.LabelSelector{MatchExpressions: []metav1.LabelSelectorRequirement{{Key: "app", Operator: metav1.LabelSelectorOpIn}}}
+	if err := s.Create(t.Context(), invalid); err != nil {
+		t.Fatal(err)
+	}
+	s.check(t, 1, 1)
+}
