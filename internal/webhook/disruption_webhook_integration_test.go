@@ -17,6 +17,8 @@ limitations under the License.
 package webhook
 
 import (
+	"time"
+
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
@@ -164,6 +166,37 @@ var _ = Describe("DisruptionWebhook", func() {
 			HaveField("Rule.APIVersions", ConsistOf("v1")),
 			HaveField("Rule.Resources", ConsistOf("pods/eviction")),
 		)))
+	})
+
+	It("rejects an eviction if the webhook is unavailable and allows it after recovery", func() {
+		pod := newPod("test-outage", nil)
+		expectAllowed(k8sClient, pod)
+		configs := &admissionregistrationv1.ValidatingWebhookConfigurationList{}
+		Expect(k8sClient.List(ctx, configs)).To(Succeed())
+		for i := range configs.Items {
+			config := &configs.Items[i]
+			for j := range config.Webhooks {
+				hook := &config.Webhooks[j]
+				if hook.Name != webhookName {
+					continue
+				}
+				// Only change this envtest API server's local webhook. The
+				// unserved endpoint must not turn admission into an allow.
+				Expect(hook.ClientConfig.URL).NotTo(BeNil())
+				original := *hook.ClientConfig.URL
+				unavailable := original + "-offline"
+				hook.ClientConfig.URL = &unavailable
+				Expect(k8sClient.Update(ctx, config)).To(Succeed())
+				DeferCleanup(func() {
+					config.Webhooks[j].ClientConfig.URL = &original
+					Expect(k8sClient.Update(ctx, config)).To(Succeed())
+					Eventually(func() error { return evict(k8sClient, pod) }, 10*time.Second).Should(Succeed())
+				})
+				Eventually(func() error { return evict(k8sClient, pod) }, 10*time.Second).Should(MatchError(ContainSubstring(webhookName)))
+				return
+			}
+		}
+		Fail("missing eviction webhook")
 	})
 
 	It("allows evicting a Pod that no WorkloadClass selects", func() {
