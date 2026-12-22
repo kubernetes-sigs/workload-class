@@ -17,113 +17,149 @@ limitations under the License.
 package utils
 
 import (
+	"crypto/sha256"
 	"fmt"
+	"math"
+	"strings"
 
-	corev1 "k8s.io/api/core/v1"
 	policyv1 "k8s.io/api/policy/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/apimachinery/pkg/util/validation"
 
 	workloadsv1alpha1 "sigs.k8s.io/workload-class/api/v1alpha1"
 )
 
 const (
-	PDBNamePrefix = "workload-"
-
-	openValue   = "100%" // Allows 100% of Pods to be unavailable
-	closedValue = 0      // Allows 0 Pods to be unavailable
+	// WorkloadKindAnnotation and WorkloadNameAnnotation identify the selector source.
+	WorkloadKindAnnotation = "workloads.x-k8s.io/workload-kind"
+	WorkloadNameAnnotation = "workloads.x-k8s.io/workload-name"
+	// ManagedByLabel and ManagedByValue mark budgets managed by the WorkloadClass controller.
+	ManagedByLabel = "workloads.x-k8s.io/managed-by"
+	ManagedByValue = "workloadclass"
+	// WorkloadUIDLabel identifies the workload, not the governing WorkloadClass.
+	WorkloadUIDLabel = "workloads.x-k8s.io/workload-uid"
+	// PartitionIDLabel holds the persistent suffix allocated to an additional partition.
+	PartitionIDLabel = "workloads.x-k8s.io/partition-id"
 )
 
-// PDBName returns the name of the PDB based on the WorkloadClass name.
-// PDBs made for WorkloadClasses will have the prefix `workload-`.
-func PDBName(wcName string) string {
-	return PDBNamePrefix + wcName
+// PDBName returns a candidate budget name independent of the governing WorkloadClass.
+// The resolved workload name includes the group identity for grouped workloads.
+// The partition is empty for the base budget, or a short DNS label allocated once
+// and retained across ownership changes. A name alone never proves ownership.
+func PDBName(kind, name, partition string) string {
+	base := "wc-" + strings.ToLower(kind) + "-" + name
+	suffix := ""
+	if partition != "" {
+		// A persisted label value is not necessarily a valid DNS label.
+		if len(validation.IsDNS1123Label(partition)) != 0 {
+			partition = pdbNameHash(partition)
+		}
+		suffix = "-" + partition
+	}
+	if len(base)+len(suffix) <= validation.DNS1123SubdomainMaxLength {
+		return base + suffix
+	}
+
+	// Keep the partition ID intact and distinguish workloads with a common prefix.
+	suffix = "-" + pdbNameHash(base) + suffix
+	prefix := strings.TrimRight(base[:validation.DNS1123SubdomainMaxLength-len(suffix)], "-.")
+	return prefix + suffix
 }
 
-// PDBBase returns a basic PDB, configured based on the WorkloadClass.
-func PDBBase(wc *workloadsv1alpha1.WorkloadClass) *policyv1.PodDisruptionBudget {
-	if wc == nil {
-		return nil
-	}
-	return &policyv1.PodDisruptionBudget{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      PDBName(wc.Name),
-			Namespace: wc.Namespace,
-		},
-	}
+func pdbNameHash(value string) string {
+	sum := sha256.Sum256([]byte(value))
+	return fmt.Sprintf("%x", sum[:8])
 }
 
-// IsEnforcedWorkloadClass reports whether ns enforces wc across all Pods in the namespace
-// via the workloads.x-k8s.io/enforced-class label.
-func IsEnforcedWorkloadClass(ns *corev1.Namespace, wc *workloadsv1alpha1.WorkloadClass) bool {
-	if ns == nil || wc == nil || !wc.DeletionTimestamp.IsZero() {
+// SyncPDBWithWorkloadClass applies the policy for one workload partition. The caller
+// verifies ownership before updating and manages the name, namespace, partition ID
+// and owner reference. Even under namespace enforcement, selector must be scoped to
+// the workload, never the entire namespace.
+func SyncPDBWithWorkloadClass(wc *workloadsv1alpha1.WorkloadClass, pdb *policyv1.PodDisruptionBudget, selector *metav1.LabelSelector, workloadUID types.UID) error {
+	if wc == nil || pdb == nil {
+		return fmt.Errorf("WorkloadClass and PDB are required")
+	}
+	if workloadUID == "" {
+		return fmt.Errorf("workload UID is required")
+	}
+	if selector == nil || len(selector.MatchLabels)+len(selector.MatchExpressions) == 0 {
+		return fmt.Errorf("a non-empty workload selector is required")
+	}
+	if _, err := metav1.LabelSelectorAsSelector(selector); err != nil {
+		return fmt.Errorf("invalid workload selector: %w", err)
+	}
+
+	if pdb.Labels == nil {
+		pdb.Labels = make(map[string]string)
+	}
+	pdb.Labels[ManagedByLabel] = ManagedByValue
+	pdb.Labels[WorkloadUIDLabel] = string(workloadUID)
+
+	// Integer minAvailable avoids depending on a scalable controller's desired
+	// replica count. A rollout surge must not permit evictions while closed.
+	minAvailable := intstr.FromInt32(math.MaxInt32)
+	validated := meta.FindStatusCondition(wc.Status.Conditions, workloadsv1alpha1.ConditionTypeValidated)
+	unprotected := validated != nil && (validated.Status == metav1.ConditionFalse || validated.Reason == workloadsv1alpha1.ReasonNoGuardrails)
+	readiness := wc.Status.MaintenanceReadiness
+	if unprotected || readiness == workloadsv1alpha1.ReadinessReady || readiness == workloadsv1alpha1.ReadinessOverdue {
+		minAvailable = intstr.FromInt32(0)
+	}
+
+	// Always allow unready Pods to drain. Replace the spec to clear any stale
+	// maxUnavailable, which is mutually exclusive with minAvailable.
+	policy := policyv1.AlwaysAllow
+	pdb.Spec = policyv1.PodDisruptionBudgetSpec{
+		Selector:                   selector.DeepCopy(),
+		MinAvailable:               &minAvailable,
+		UnhealthyPodEvictionPolicy: &policy,
+	}
+	return nil
+}
+
+// IsManagedPDB reports whether a PDB carries both workload labels and a
+// WorkloadClass controller reference. A matching name is not evidence of
+// ownership. Before writing, callers must still verify the live owner and
+// workload UIDs and the partition identity.
+func IsManagedPDB(pdb *policyv1.PodDisruptionBudget) bool {
+	if pdb == nil || pdb.Labels[ManagedByLabel] != ManagedByValue || pdb.Labels[WorkloadUIDLabel] == "" {
 		return false
 	}
-	return ns.Labels[workloadsv1alpha1.EnforcedWorkloadClassLabel] == wc.Name
+	kind, name := pdb.Annotations[WorkloadKindAnnotation], pdb.Annotations[WorkloadNameAnnotation]
+	if kind == "" || name == "" || pdb.Name != PDBName(kind, name, pdb.Labels[PartitionIDLabel]) {
+		return false
+	}
+	owner := metav1.GetControllerOfNoCopy(pdb)
+	if owner == nil || owner.Kind != "WorkloadClass" || owner.Name == "" || owner.UID == "" {
+		return false
+	}
+	gv, err := schema.ParseGroupVersion(owner.APIVersion)
+	return err == nil && gv.Group == workloadsv1alpha1.GroupVersion.Group && gv.Version != ""
 }
 
-// SyncPDBWithWorkloadClass configures the PDB to match the WorkloadClass' disruption policy.
-//
-// When enforced is true (i.e. the Namespace's workloads.x-k8s.io/enforced-class label names wc),
-// the enforced WorkloadClass overrides PodSelector matching and applies to every Pod in the namespace,
-// so pdb.Spec.Selector is set to an empty LabelSelector (&metav1.LabelSelector{}) to match all Pods
-// in the namespace. Under an enforced-class Namespace, the controller must only maintain a PDB for
-// the enforced WorkloadClass and delete managed PDBs for all other WorkloadClasses in that namespace
-// so that no Pod is covered by multiple class PDBs.
-//
-// Otherwise, pdb.Spec.Selector is a copy of wc.Spec.PodSelector (which in policy/v1 matches no Pods
-// when nil). Overlapping PodSelectors across WorkloadClasses in the same namespace are only reported
-// through the informational PodSelectorOverlap condition and do not open the PDB.
-func SyncPDBWithWorkloadClass(wc *workloadsv1alpha1.WorkloadClass, pdb *policyv1.PodDisruptionBudget, enforced ...bool) error {
-	if wc == nil {
-		return fmt.Errorf("failed to sync PDB with WorkloadClass, WorkloadClass is nil")
-	}
-
-	if pdb == nil {
-		return fmt.Errorf("failed to sync PDB with WorkloadClass, PDB is nil")
-	}
-
-	if pdb.Name == "" {
-		pdb.Name = PDBName(wc.Name)
-	}
-	if pdb.Namespace == "" {
-		pdb.Namespace = wc.Namespace
-	}
-
-	if len(enforced) > 0 && enforced[0] {
-		pdb.Spec.Selector = &metav1.LabelSelector{}
-	} else {
-		pdb.Spec.Selector = wc.Spec.PodSelector.DeepCopy()
-	}
-
-	// AlwaysAllow allows evicting unhealthy (unready) Pods even when maxUnavailable is 0
-	// so broken Pods (e.g. in CrashLoopBackOff) do not hold up node drains or upgrades.
-	policy := policyv1.AlwaysAllow
-	pdb.Spec.UnhealthyPodEvictionPolicy = &policy
-
-	open := intstr.FromString(openValue)
-	closed := intstr.FromInt32(closedValue)
-
-	// If the WorkloadClass failed validation, do not block evictions via the PDB.
-	for _, cond := range wc.Status.Conditions {
-		if cond.Type == workloadsv1alpha1.ConditionTypeValidated && cond.Status == metav1.ConditionFalse {
-			pdb.Spec.MaxUnavailable = &open
-			return nil
+// UserPDBSelectors compiles user PDB selectors once for a single namespace.
+// A nil policy/v1 selector matches nothing; an empty selector matches all Pods.
+// The caller checks every replica against the result before partitioning a
+// workload: even one match gives user PDBs precedence for the whole workload.
+func UserPDBSelectors(pdbs []policyv1.PodDisruptionBudget) ([]labels.Selector, error) {
+	selectors := make([]labels.Selector, 0, len(pdbs))
+	for i := range pdbs {
+		pdb := &pdbs[i]
+		if pdb.Namespace != pdbs[0].Namespace {
+			return nil, fmt.Errorf("cannot combine PDB selectors from namespaces %q and %q", pdbs[0].Namespace, pdb.Namespace)
 		}
+		if pdb.Spec.Selector == nil || IsManagedPDB(pdb) {
+			continue
+		}
+		selector, err := metav1.LabelSelectorAsSelector(pdb.Spec.Selector)
+		if err != nil {
+			return nil, fmt.Errorf("invalid selector for PDB %s/%s: %w", pdb.Namespace, pdb.Name, err)
+		}
+		selectors = append(selectors, selector)
 	}
-
-	maxUnavailableMap := map[workloadsv1alpha1.MaintenanceReadiness]*intstr.IntOrString{
-		workloadsv1alpha1.ReadinessReady:    &open,
-		workloadsv1alpha1.ReadinessNotReady: &closed,
-		workloadsv1alpha1.ReadinessOverdue:  &open,
-	}
-
-	// Set MaxUnavailable based on the WorkloadClass' MaintenanceReadiness
-	if val, ok := maxUnavailableMap[wc.Status.MaintenanceReadiness]; ok {
-		pdb.Spec.MaxUnavailable = val
-	} else {
-		pdb.Spec.MaxUnavailable = &closed
-	}
-
-	return nil
+	return selectors, nil
 }

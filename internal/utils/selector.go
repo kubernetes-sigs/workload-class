@@ -43,12 +43,7 @@ func SelectorsOverlap(a, b *metav1.LabelSelector) (bool, error) {
 		if _, err := metav1.LabelSelectorAsSelector(sel); err != nil {
 			return false, fmt.Errorf("invalid label selector: %w", err)
 		}
-		for k, v := range sel.MatchLabels {
-			constraintFor(constraints, k).add(metav1.LabelSelectorOpIn, []string{v})
-		}
-		for _, expr := range sel.MatchExpressions {
-			constraintFor(constraints, expr.Key).add(expr.Operator, expr.Values)
-		}
+		addSelector(constraints, sel)
 	}
 
 	for _, c := range constraints {
@@ -57,6 +52,16 @@ func SelectorsOverlap(a, b *metav1.LabelSelector) (bool, error) {
 		}
 	}
 	return true, nil
+}
+
+// addSelector intersects the constraints with a previously validated, non-nil selector.
+func addSelector(constraints map[string]*keyConstraint, sel *metav1.LabelSelector) {
+	for k, v := range sel.MatchLabels {
+		constraintFor(constraints, k).add(metav1.LabelSelectorOpIn, []string{v})
+	}
+	for _, expr := range sel.MatchExpressions {
+		constraintFor(constraints, expr.Key).add(expr.Operator, expr.Values)
+	}
 }
 
 // keyConstraint accumulates all the requirements placed on a single label key.
