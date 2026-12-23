@@ -186,6 +186,17 @@ const (
 	// in the same namespace.
 	ReasonNoSelectorOverlap = "NoSelectorOverlap"
 
+	// ConditionTypeEmergencyOverrideActive indicates whether an emergencyOverride is currently bypassing
+	// disruption constraints on a WorkloadClass or WorkloadClassGuardrail.
+	ConditionTypeEmergencyOverrideActive = "EmergencyOverrideActive"
+
+	// ReasonClusterEmergencyOverride indicates that a cluster-wide WorkloadClassGuardrail emergencyOverride is active.
+	ReasonClusterEmergencyOverride = "ClusterEmergencyOverride"
+	// ReasonWorkloadClassEmergencyOverride indicates that the WorkloadClass's own emergencyOverride is active.
+	ReasonWorkloadClassEmergencyOverride = "WorkloadClassEmergencyOverride"
+	// ReasonNoEmergencyOverride indicates that no emergencyOverride is currently active.
+	ReasonNoEmergencyOverride = "NoEmergencyOverride"
+
 	// ConditionTypeMaintenanceAllowed indicates whether maintenance can currently disrupt the pods selected by the
 	// WorkloadClass. It is True when MaintenanceReadiness is Ready or Overdue, False when it is NotReady, and Unknown
 	// when it is Unknown. If the WorkloadClass is not validated, its Reason is the Reason of the Validated condition
