@@ -5,9 +5,17 @@ metadata:
   name: manager-role
 rules:
 - apiGroups:
+  - ""
+  resources:
+  - pods
+  verbs:
+  - list
+  - watch
+- apiGroups:
   - workloads.x-k8s.io
   resources:
   - workloadclasses
+  - workloadclassguardrails
   verbs:
   - get
   - list
@@ -20,22 +28,4 @@ rules:
   verbs:
   - get
   - patch
-  - update
-- apiGroups:
-  - workloads.x-k8s.io
-  resources:
-  - workloadclassguardrails
-  verbs:
-  - create
-  - delete
-  - get
-  - list
-  - patch
-  - update
-  - watch
-- apiGroups:
-  - workloads.x-k8s.io
-  resources:
-  - workloadclassguardrails/finalizers
-  verbs:
   - update
